@@ -988,6 +988,19 @@ function addressList(w, accent) {
     t('tap an address to copy it or open it on the explorer', 'bs c-faint'), spacer(6), rows);
 }
 
+/**
+ * A movement's amount (Kilowallet 1.6.6): "+12 000 sats" received; "−50 000 sats · fee 210" sent, what went
+ * to the recipient with the fee apart; "−210 sats · fee only (to your own addresses)"; "−50 210 sats · fee incl."
+ * when the fee isn't known (a round with other people's coins).
+ */
+function movementAmount(tx) {
+  if (tx.net >= 0) return '+' + groupSats(tx.net) + ' sats';
+  if (tx.fee == null) return '−' + groupSats(-tx.net) + ' sats · ' + tr('fee incl.');
+  const sent = Math.max(0, -tx.net - tx.fee);
+  return sent === 0 ? '−' + groupSats(tx.fee) + ' sats · ' + tr('fee only (to your own addresses)')
+    : '−' + groupSats(sent) + ' sats · ' + tr('fee ' + groupSats(tx.fee));
+}
+
 /** Movements, newest first, with what was left after each (MovementsCard). */
 function movementsCard(w, accent) {
   const txs = w.transactions || [];
@@ -999,7 +1012,7 @@ function movementsCard(w, accent) {
       tx.net <= 0 ? tbtn('✕ cancel', COLORS.warn, e => { e.stopPropagation(); bumpDialog(tx, 'cancel', accent); }, 'bs') : null) : null)
       : t(`${tx.confirmations} conf` + (tx.confirmations >= 6 ? '  ✓' : ''), 'bs', { style: { color: tx.confirmations >= 6 ? COLORS.good : COLORS.soft } });
     const r = row('rowtap', weight(
-      t(R(street((tx.net >= 0 ? '+' : '−') + groupSats(Math.abs(tx.net)) + ' sats')), 'bm', { style: { color: tx.net >= 0 ? COLORS.good : COLORS.main } }),
+      t(R(street(movementAmount(tx))), 'bm', { style: { color: tx.net >= 0 ? COLORS.good : COLORS.main } }),
       t(street(`(left: ${groupSats(tx.left)} sats)`), 'bs c-soft'),
       t(R(tx.txid.slice(0, 8) + '…' + tx.txid.slice(-6)), 'bs c-faint')), right).also(() => txDetail(tx, accent));
     r.style.padding = '3px 0';

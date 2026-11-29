@@ -1080,8 +1080,12 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         var left = conf + pending + immature
         val txArr = JSONArray()
         for (t in txs) {
+            // A send's miners' fee, when it makes sense (Knots reports one even for a round with
+            // other people's inputs, where it is not ours): the page shows the recipient's amount
+            // and the fee apart (Kilowallet 1.6.6).
+            val fee = t.fee?.takeIf { f -> t.net < 0 && f >= 0 && f <= -t.net }
             txArr.put(JSONObject().put("txid", t.txid).put("net", t.net).put("confirmations", t.confirmations)
-                .put("time", t.time).put("left", left))
+                .put("time", t.time).put("left", left).put("fee", fee ?: JSONObject.NULL))
             left -= t.net
         }
         val utxos = wallets().flatMap { it.utxos() }.sortedByDescending { it.value }
