@@ -91,6 +91,26 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
         return (saved + live).toSet()
     }
 
+    /** What the chain said about each outpoint ("txid:vout" → mixed?), asked once per coin. */
+    private val chainMixed = ConcurrentHashMap<String, Boolean>().also { m ->
+        settings().optJSONObject("mixed_chain")?.let { o -> o.keys().forEach { k -> m[k] = o.optBoolean(k) } }
+    }
+
+    /**
+     * True when the coin's transaction has the shape of a Kilojoin round (see [MixedChain]): for coins
+     * mixed by another device. The node wallet [walletName] has the transaction (no txindex needed).
+     */
+    fun mixedOnChain(txid: String, vout: Int, walletName: String): Boolean {
+        val key = "$txid:$vout"
+        chainMixed[key]?.let { return it }
+        val hex = runCatching { (rpc.call("gettransaction", txid, true, wallet = walletName) as JSONObject).optString("hex") }
+            .getOrNull()?.takeIf { it.isNotEmpty() } ?: return false      // ask again next time
+        val mixed = MixedChain.looksMixed(hex, vout)
+        chainMixed[key] = mixed
+        synchronized(this) { setSetting("mixed_chain", JSONObject(chainMixed.toMap())) }
+        return mixed
+    }
+
     @Synchronized
     private fun rememberMixed(scriptHex: Collection<String>) {
         val all = mixedScripts()

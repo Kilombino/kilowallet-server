@@ -608,8 +608,12 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         require(d.inputs.none { it.outpoint in locked }) { "A coin of this send is in a coinjoin round right now: leave the pool first, or pick other coins." }
     }
 
+    /** Mixed: an output of one of this server's rounds, or (0.11.2) a coin whose transaction is a Kilojoin round. */
     @Suppress("UNUSED_PARAMETER")
-    private fun isMixed(w: NodeWallet, u: NodeWallet.Utxo, mixed: Set<String>) = walletOf(u).script(u.branch, u.index).toHex() in mixed
+    private fun isMixed(w: NodeWallet, u: NodeWallet.Utxo, mixed: Set<String>): Boolean {
+        val owner = walletOf(u)
+        return owner.script(u.branch, u.index).toHex() in mixed || coinjoin.mixedOnChain(u.txid, u.vout, owner.name)
+    }
 
     /**
      * A send, with coins in a live round left out. Without coin control, unmixed coins are
@@ -634,7 +638,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     /** A warning when the send would undo a mix: a mixed coin spent with others ties them together again. */
     private fun mixWarning(w: NodeWallet, d: Spend.Draft): String? {
         val mixed = coinjoin.mixedScripts()
-        if (mixed.isEmpty() || d.cpfpParent != null || d.replaces != null) return null
+        if (d.cpfpParent != null || d.replaces != null) return null
         val nMixed = d.inputs.count { isMixed(w, it, mixed) }
         return when {
             nMixed > 0 && d.inputs.size > nMixed -> "You are spending mixed and unmixed coins together: anyone can link them again, which undoes the coinjoin."
