@@ -542,7 +542,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         check(!joinblaket.running) { JoinBlaket.BUSY }
         require((b.optJSONArray("extra")?.length() ?: 0) == 0) { "One recipient only: JoinBlaket pays one address per CoinJoin." }
         val to = resolve(b.optString("to")).trim()
-        require(joinblaket.p2wpkhScript(to) != null) { JoinBlaket.ONLY_BC1Q }
+        require(joinblaket.destinationScript(to) != null) { JoinBlaket.ONLY_PLAIN }
         val amount = b.optLong("amount", 0)
         require(amount > 0) { com.kilombino.pyblockwatch.joinblaket.TakerText.fill(com.kilombino.pyblockwatch.joinblaket.TakerText.INVALID_REQUEST, "the amount must be above zero") }
         return Triple(walletFor(ScriptType.P2WPKH)!!, to, amount)
@@ -1271,7 +1271,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     })
 
     companion object {
-        const val VERSION = "0.12.0"
+        const val VERSION = "0.12.1"
         /** How far (per branch) a replaced transaction's coins are looked up in this wallet. */
         const val OURS = 400
 

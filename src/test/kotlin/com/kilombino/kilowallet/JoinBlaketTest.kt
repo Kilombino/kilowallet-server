@@ -32,24 +32,33 @@ class JoinBlaketTest {
         assertEquals(JoinBlaket.NO_COINS, jb.precheck(emptyList(), emptyList(), 1_000_000))
     }
 
-    @Test fun onlyPlainBc1q() {
+    @Test fun anyPlainAddressWithAWarningForTheOdd() {
         val jb = JoinBlaket(dir, rpc, "127.0.0.1:9050")
-        assertNotNull(jb.p2wpkhScript("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"))
-        assertNull(jb.p2wpkhScript("bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297")) // Taproot
-        assertNull(jb.p2wpkhScript("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3")) // P2WSH
-        assertNull(jb.p2wpkhScript("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"))
-        val spk = jb.p2wpkhScript("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")!!
-        assertNull(jb.p2wpkhScript(JbNetwork.REGTEST.p2wpkhAddress(spk)), "bcrt1 only in a regtest test")
+        assertNotNull(jb.destinationScript("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"))
+        assertFalse(jb.standsOut("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"))
+        // 1.7.1: P2WSH, Taproot, P2SH and P2PKH are paid too, and stand out among the CoinJoin's bc1q outputs
+        for (a in listOf("bc1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rusxg3297",
+                "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+                "3J98t1WpEZ73CNmQviecrnyiWrnqRhWNLy", "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2")) {
+            assertNotNull(jb.destinationScript(a), a)
+            assertTrue(jb.standsOut(a), a)
+        }
+        assertNull(jb.destinationScript("satoshi@example.com"))
+        assertNull(jb.destinationScript("sp1qqgste7k9hx0qftg6qmwlkqtwuy6cycyavzmzj85c6qdfhjdpdjtdgqjuexzk6murw56suy3e0rd2cgqvycxttddwsvgxe2usfpxumr70xc9pkqwv"))
+        val spk = jb.destinationScript("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")!!
+        assertNull(jb.destinationScript(JbNetwork.REGTEST.p2wpkhAddress(spk)), "bcrt1 only in a regtest test")
         assertEquals(JbNetwork.MAINNET, jb.network)
     }
 
     @Test fun regtestLabTakesBcrt() {
         val jb = JoinBlaket(dir, rpc, "127.0.0.1:9050", Triple("127.0.0.1", 15322, "127.0.0.1:15322"))
         assertEquals(JbNetwork.REGTEST, jb.network)
-        val spk = jb.p2wpkhScript("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")!!
+        val spk = jb.destinationScript("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")!!
         val bcrt = jb.network.p2wpkhAddress(spk)
         assertTrue(bcrt.startsWith("bcrt1q"))
-        assertEquals(spk.toList(), jb.p2wpkhScript(bcrt)!!.toList())
+        assertEquals(spk.toList(), jb.destinationScript(bcrt)!!.toList())
+        val tr = com.kilombino.pyblockwatch.crypto.Bech32.encodeSegwit("bcrt", 1, ByteArray(32) { 7 })
+        assertTrue(jb.standsOut(tr))
     }
 
     @Test fun withoutTorNothingStarts() {

@@ -7,8 +7,23 @@
 const J = { m: null, key: '', at: 0, round: null, known: false, dlg: null, body: null, error: null, copied: false };
 const JB_EXPLORER = 'https://mempool.kilombino.com/tx/';
 
-/** A plain bc1q address (the CoinJoin's equal outputs are all native SegWit); bcrt1q in a regtest test. */
-const jbBc1q = a => /^(bc1q|bcrt1q)[02-9ac-hj-np-z]{38}$/.test((a || '').trim().toLowerCase()) && (a.trim() === a.trim().toLowerCase() || a.trim() === a.trim().toUpperCase());
+/**
+ * What a JoinBlaket payment can go to (as the app since 1.7.1): 'plain' for a single-key bc1q (it
+ * looks like the CoinJoin's other outputs), 'odd' for P2WSH, Taproot, P2SH or P2PKH (paid, with a
+ * warning: it stands out), null for anything else (sp1…, user@domain…). bcrt1 in a regtest test.
+ * The server checks the address itself before the round.
+ */
+const jbKind = a => {
+  const s = (a || '').trim();
+  if (!s || s.includes('@')) return null;
+  const l = s.toLowerCase();
+  if (/^(bc1|bcrt1)/.test(l) && s !== l && s !== s.toUpperCase()) return null;
+  if (/^(bc1q|bcrt1q)[02-9ac-hj-np-z]{38}$/.test(l)) return 'plain';
+  if (/^(bc1[qp]|bcrt1[qp])[02-9ac-hj-np-z]{58}$/.test(l)) return 'odd';
+  if (/^[13][1-9A-HJ-NP-Za-km-z]{25,34}$/.test(s)) return 'odd';
+  return null;
+};
+const JB_STANDS_OUT = 'This is a script or Taproot address, not a single-key bc1q. The CoinJoin outputs are all single-key bc1q, so this payment output will stand out: much less privacy than a normal JoinBlaket payment.';
 
 /** SEND's JoinBlaket block, in [box]: the market for what is typed now, read again every 30 s. */
 function jbCheck(f, box, accent) {
@@ -51,7 +66,8 @@ function jbDraw(box) {
     if (m.makers === 1) kids.push(t('With a single maker, that maker can link your coin to your payment.', 'bs c-warn'));
   }
   const takes = !!(read && m.takes && J.key.startsWith(amt + '|'));
-  const recipientOk = jbBc1q(f.to);
+  const kind = jbKind(f.to);
+  const recipientOk = kind !== null;
   const running = !!(J.round && !J.round.finished);
   const tor = !!(m && m.tor), torUp = !!(m && m.torUp);
   const ready = read && takes && !extra && amt > 0 && recipientOk && !(m && m.blocker) && !running && tor && torUp && (!f.coinControl || f.coins.size > 0);
@@ -62,11 +78,12 @@ function jbDraw(box) {
   else if (m && !torUp) why = ['Tor does not answer on this server right now, and the JoinBlaket directory is reached only through Tor.'];
   else if (!read || !takes || amt <= 0) why = null;
   else if (extra) why = ['One recipient only: JoinBlaket pays one address per CoinJoin.'];
-  else if (!recipientOk) why = ['Only plain bc1q addresses can be paid through JoinBlaket.'];
+  else if (!recipientOk) why = ['JoinBlaket pays a plain address (bc1q, bc1p, 1… or 3…), not a silent payment (sp1…) or a user@domain name.'];
   else if (m.blocker) why = [m.blocker];
   else if (running) why = ['Another JoinBlaket payment is going: wait for it to end.'];
   else why = ["You confirm the makers' fees and the mining fee before anything is signed. It takes a few minutes, over Tor."];
   if (why) why.forEach(w => kids.push(t(w, small)));
+  if (kind === 'odd' && read && takes && amt > 0) kids.push(t(JB_STANDS_OUT, 'bs c-warn'));
   if (J.error) kids.push(t(J.error, 'bs c-bad'));
   box.replaceChildren(...kids);
 }
@@ -74,6 +91,8 @@ function jbDraw(box) {
 /** The button: the coins checked first (5 confirmations, 20 % of the amount), then the password, then the round. */
 async function jbPay(f, box) {
   J.error = null;
+  // A script or Taproot address: paid, but its output stands out among the CoinJoin's bc1q ones. Asked first.
+  if (jbKind(f.to) === 'odd' && !(await jbAskStandsOut())) return;
   const req = { to: cleanDest(f.to), amount: Number(f.amount || 0), rate: Number(String(f.rate || '1').replace(',', '.')) || 1,
     coins: f.coinControl ? [...f.coins] : [] };
   try { await api('joinblaket/precheck', req); }
@@ -85,6 +104,16 @@ async function jbPay(f, box) {
     S.sheet = null; S.form = null; render();
     jbOpen();
   } catch (e) { J.error = e.message; if (box.isConnected) jbDraw(box); }
+}
+
+/** "Less privacy with this address": true when the user pays anyway. */
+function jbAskStandsOut() {
+  return new Promise(resolve => {
+    let yes = false;
+    const d = dialog({ cls: 'prompt', title: 'Less privacy with this address', body: [t(JB_STANDS_OUT, 'bs', { style: { color: '#CAC4D0' } })],
+      buttons: [tbtn('CANCEL', '#D0BCFF', () => d.close()), tbtn('PAY ANYWAY', COLORS.warn, () => { yes = true; d.close(); })],
+      onclose: () => resolve(yes) });
+  });
 }
 
 // ------------------------------------------------------------------ the round's sheet

@@ -13,6 +13,7 @@ import com.kilombino.pyblockwatch.joinblaket.DirectoryClient
 import com.kilombino.pyblockwatch.joinblaket.DirectoryPool
 import com.kilombino.pyblockwatch.joinblaket.DirectoryException
 import com.kilombino.pyblockwatch.joinblaket.FileCommitmentStore
+import com.kilombino.pyblockwatch.joinblaket.JbDestination
 import com.kilombino.pyblockwatch.joinblaket.JbNetwork
 import com.kilombino.pyblockwatch.joinblaket.JoinBlaketDirectory
 import com.kilombino.pyblockwatch.joinblaket.NickIdentity
@@ -152,15 +153,30 @@ class JoinBlaket(
     // ------------------------------------------------------------------ addresses on this round's network
 
     /**
-     * The scriptPubKey of [address] if it is a plain bc1q address (the CoinJoin's equal outputs are
-     * all native SegWit), else null. In the regtest lab a `bcrt1q` address, or the `bc1q` the
-     * server shows for a regtest wallet, both work.
+     * The scriptPubKey of [address] if a JoinBlaket payment can go to it: any plain address
+     * (P2WPKH, P2WSH, P2TR, P2SH, P2PKH, as the app since 1.7.1 and JoinMarket-NG), else null.
+     * Anything but a single-key bc1q stands out among the CoinJoin's outputs: the page warns
+     * ([standsOut]). In the regtest lab a `bcrt1…` address, or the `bc1…` the server shows for a
+     * regtest wallet, both work.
      */
-    fun p2wpkhScript(address: String): ByteArray? {
+    fun destinationScript(address: String): ByteArray? {
         val a = address.trim()
+        if (a.contains('@') || a.lowercase().startsWith("sp1")) return null
         val spk = runCatching { Address.decodeToScriptPubKey(a) }.getOrNull()
-            ?: if (network == JbNetwork.REGTEST) Bech32.decodeSegwit("bcrt", a)?.let { byteArrayOf(0, it.program.size.toByte()) + it.program } else null
-        return spk?.takeIf { it.size == 22 && it[0] == 0.toByte() && it[1] == 0x14.toByte() }
+            ?: if (network == JbNetwork.REGTEST) runCatching { network.scriptPubKey(a) }.getOrNull() else null
+        return spk?.takeIf { JbDestination.of(it) != null }
+    }
+
+    /** True when a payment to [address] stands out among the CoinJoin's single-key bc1q outputs. */
+    fun standsOut(address: String): Boolean = destinationScript(address)?.let { JbDestination.of(it)?.standsOut } == true
+
+    /** [spk] spelled for this round's network (the taker decodes the recipient on it). */
+    private fun networkAddress(spk: ByteArray, typed: String): String = when {
+        JbDestination.of(spk) == JbDestination.P2WPKH -> network.p2wpkhAddress(spk)
+        network == JbNetwork.MAINNET -> typed.trim()
+        spk[0] == 0.toByte() || (spk[0].toInt() and 0xff) in 0x51..0x60 ->
+            Bech32.encodeSegwit(network.hrp, if (spk[0] == 0.toByte()) 0 else (spk[0].toInt() and 0xff) - 0x50, spk.copyOfRange(2, spk.size))
+        else -> typed.trim()
     }
 
     // ------------------------------------------------------------------ before unlocking
@@ -202,7 +218,7 @@ class JoinBlaket(
         require(torSocks != null) { NO_TOR }
         require(w.type == ScriptType.P2WPKH) { NOT_SUPPORTED }
         require(coins.isNotEmpty()) { NO_COINS }
-        val to = p2wpkhScript(recipient) ?: throw IllegalArgumentException(ONLY_BC1Q)
+        val to = destinationScript(recipient) ?: throw IllegalArgumentException(ONLY_PLAIN)
         val master = Spend.master(secret)
         val takerCoins = coins.map { u ->
             require(u.type == ScriptType.P2WPKH) { NOT_SUPPORTED }
@@ -214,7 +230,7 @@ class JoinBlaket(
         }
         // A fresh change address of this wallet, taken now: no other send or pool can be given it.
         val change = w.freshChange().second
-        val request = TakerRequest(network.p2wpkhAddress(to), amount, feeRate, takerCoins, network.p2wpkhAddress(change))
+        val request = TakerRequest(networkAddress(to, recipient), amount, feeRate, takerCoins, network.p2wpkhAddress(change))
         val r = Round(request, View(amount, recipient.trim(), System.currentTimeMillis() / 1000)) { w.noteSent(it) }
         round = r
         r.job = scope.launch {
@@ -384,7 +400,7 @@ class JoinBlaket(
         const val CHAIN = "Your BTC server could not be reached or its data did not verify. Nothing was sent."
         const val BUSY = "Another JoinBlaket payment is going: wait for it to end."
         const val NO_COINS = "No confirmed bc1q coins to pay from."
-        const val ONLY_BC1Q = "Only plain bc1q addresses can be paid through JoinBlaket."
+        const val ONLY_PLAIN = "JoinBlaket pays a plain address (bc1q, bc1p, 1… or 3…), not a silent payment (sp1…) or a user@domain name."
         const val NOT_SUPPORTED = "JoinBlaket needs a spending wallet with native SegWit (bc1q) addresses."
         /** JoinBlaket's PoDLE needs a coin with 5 confirmations and 20% of the amount: said before unlocking (the app's texts). */
         const val WAIT_CONFIRMATIONS =

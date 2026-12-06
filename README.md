@@ -42,8 +42,9 @@ phone, that reads the chain straight from your own node — no Electrum server.
   send to Ark, Lightning or a Bitcoin (BLAKE2b) address with the exact cost shown first; renew, coin control,
   emergency exit; alerts (StartOS notifications and Telegram) for payments, renewals and coins
   close to expiry. Hot wallets only.
-- **PAY THROUGH JOINBLAKET** (as the app since 1.6.0): one payment to one bc1q address sent as the
-  CoinJoin output of a JoinMarket CoinJoin on the BTC chain, with makers that hold a fidelity bond
+- **PAY THROUGH JOINBLAKET** (as the app since 1.6.0): one payment to one address sent as the
+  CoinJoin output (since 0.12.1 also a P2WSH, Taproot, P2SH or P2PKH address, with a warning: unlike a
+  single-key bc1q it stands out among the CoinJoin's outputs) of a JoinMarket CoinJoin on the BTC chain, with makers that hold a fidelity bond
   (the app's own taker code). SEND shows the market (makers, minimum, maximum, the cost for the
   amount); you confirm each maker's fee and the mining fee before anything about your coins leaves
   the server. Needs Tor (the directories are onions). Hot wallets with bc1q addresses only.
