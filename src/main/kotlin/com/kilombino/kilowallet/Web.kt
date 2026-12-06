@@ -8,6 +8,7 @@ import com.kilombino.pyblockwatch.crypto.Bip39
 import com.kilombino.pyblockwatch.crypto.Hashes.toHex
 import com.kilombino.pyblockwatch.crypto.Psbt
 import com.kilombino.pyblockwatch.crypto.ScriptType
+import com.kilombino.pyblockwatch.roblo.RobloWallet
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import org.json.JSONArray
@@ -28,7 +29,9 @@ import java.util.concurrent.Executors
  */
 class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc = ArkRpc(null, null, null, null),
           /** PAY THROUGH JOINBLAKET (the app since 1.6.0): its Tor proxy, or none. */
-          val joinblaket: JoinBlaket = JoinBlaket(dir, rpc, null)) {
+          val joinblaket: JoinBlaket = JoinBlaket(dir, rpc, null),
+          /** 🤖 ROBLO (the app since 1.7.0): the Roblosats client, on this server's Tor proxy. */
+          roblo: Roblo? = null) {
     /** How the Ark engine reaches the node (the same RPC as the wallet's). */
     data class ArkRpc(val url: String?, val user: String?, val pass: String?, val cookie: String?)
     private val vault = Vault(dir)
@@ -79,13 +82,24 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     @Volatile private var chain: ChainCheck.Result = ChainCheck.Result(ChainCheck.State.UNREACHABLE, detail = "not checked yet")
     @Volatile private var nodeWorkStarted = false
 
+    /** 🤖 ROBLO: the Roblosats client's bridge and its store ([Roblo]). */
+    val roblo: Roblo = roblo ?: Roblo(dir, joinblaket.torSocks, version = { version() })
+    /** ROBLO's wallet requests: the review prepared for the request it pays (draft id → request uuid). */
+    private val robloDrafts = ConcurrentHashMap<String, String>()
+    /** ROBLO's address request: the address shown for it (request uuid → address). */
+    private val robloAddresses = ConcurrentHashMap<String, Pair<Int, String>>()
+
+    private fun version(): String = javaClass.`package`?.implementationVersion ?: VERSION
+
     init {
         coinjoin.secretProvider = { secret }
         coinjoin.load()
-        server.executor = Executors.newFixedThreadPool(8)
+        // 16: ROBLO's page holds one in a long poll, and its calls come in bursts.
+        server.executor = Executors.newFixedThreadPool(16)
         server.createContext("/") { ex -> runCatching { route(ex) }.onFailure { e -> runCatching { reply(ex, 400, err(e.message ?: "error")) } } }
         Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay({ runCatching { checkChain() } }, 0, 60, java.util.concurrent.TimeUnit.SECONDS)
         ark.startTimers()
+        Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay({ runCatching { this.roblo.sweep() } }, 30, 30, java.util.concurrent.TimeUnit.SECONDS)
         Runtime.getRuntime().addShutdownHook(Thread { runCatching { ark.shutdown() } })
     }
 
@@ -239,9 +253,11 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         }
         // The BIP-39 word list, for the restore boxes' suggestions and the words check (as the app's).
         if (p == "/bip39.json") return reply(ex, 200, JSONArray(com.kilombino.pyblockwatch.crypto.Bip39Wordlist.WORDS), "application/json")
+        if (p == "/roblo") { ex.responseHeaders.add("Location", "/roblo/"); ex.sendResponseHeaders(301, -1); ex.close(); return }
+        if (p.startsWith("/roblo/")) return robloStatic(ex, p.removePrefix("/roblo/"))
         if (!p.startsWith("/api/")) return static(ex, if (p == "/") "index.html" else p.removePrefix("/"))
         if (p == "/api/state") return reply(ex, 200, JSONObject().put("mode", mode()).put("unlocked", authed(ex))
-            .put("version", javaClass.`package`?.implementationVersion ?: VERSION).put("chain", chain.json()))
+            .put("version", version()).put("chain", chain.json()))
         // A node on another chain (or not known yet to be on this one): nothing but locking goes through.
         if (!chain.ok && p != "/api/lock") return reply(ex, 503, err(chain.title() + ". " + chain.message()).put("chain", chain.json()))
         val b = if (ex.requestMethod == "POST") body(ex) else JSONObject()
@@ -256,7 +272,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         if (!authed(ex)) return reply(ex, 401, err("locked"))
         val w = wallet ?: return reply(ex, 409, err("No wallet yet."))
         when (p) {
-            "/api/lock" -> { secret = null; token = null; reply(ex, 200, ok()) }
+            "/api/lock" -> { secret = null; token = null; roblo.locked(); reply(ex, 200, ok()) }
             "/api/wallet" -> reply(ex, 200, walletJson(w))
             "/api/receive/next" -> {
                 val rw = if (b.optString("type") == "p2tr") walletTr ?: error("Unlock the wallet once to set up its Taproot addresses.") else w
@@ -345,8 +361,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             }
             "/api/password" -> {
                 val s = recheck(b)
-                if (mode() == "hot") vault.store(s.words, s.passphrase, b.getString("newPassword"))
-                else vault.store(listOf("watch-only"), "", b.getString("newPassword"))
+                if (mode() == "hot") vault.store(s.words, s.passphrase, b.getString("newPassword"), s.robloKey)
+                else vault.store(listOf("watch-only"), "", b.getString("newPassword"), s.robloKey)
                 reply(ex, 200, ok())
             }
             "/api/rescan" -> { Thread { wallets().forEach { x -> runCatching { x.rescan(b.optInt("from", 0)) } } }.start(); reply(ex, 200, ok()) }
@@ -354,7 +370,10 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 recheck(b)
                 require(coinjoin.live().isEmpty()) { "A coin of this wallet is in a coinjoin round: leave the pool first." }
                 require(!joinblaket.running) { JoinBlaket.BUSY }
+                require(RobloWallet.request.value == null) { "Roblosats is waiting for this wallet (a payment or an address): answer it first." }
                 coinjoin.clear()
+                // Roblosats' robots go too: their store's key was in this wallet's vault.
+                roblo.forget()
                 // The Ark wallet goes too, but its folder is only set aside: it may still hold coins.
                 ark.forget()
                 saveCfg { it.remove("accountKey"); it.remove("accountKeyTr"); it.remove("mode"); it.remove("type"); it.remove("createdHeight") }
@@ -366,8 +385,133 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 p.startsWith("/api/coinjoin") -> coinjoinRoute(ex, p, b, w)
                 p.startsWith("/api/joinblaket") -> joinblaketRoute(ex, p, b)
                 p.startsWith("/api/ark") -> arkRoute(ex, p, b)
+                p.startsWith("/api/roblo/") -> robloRoute(ex, p, b, w)
                 else -> reply(ex, 404, err("not found"))
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ 🤖 ROBLO (Roblosats, the app's ROBLO tab)
+
+    /** The wallet functions this wallet offers the client: paying on-chain needs the hot wallet's keys; an address, any wallet. */
+    private fun robloFeatures(): List<String> = when (mode()) {
+        "hot" -> listOf("walletPay", "walletAddress")
+        "watch" -> listOf("walletAddress")
+        else -> emptyList()
+    }
+
+    private fun robloExplorer(): String = cfg().optString("explorer", "https://mempool.kilombino.com")
+
+    /**
+     * The client's files at /roblo/: index.html with the bridge's shim and the sandbox policy (only
+     * this server may frame it), the rest as they are (public: the published client; any origin may
+     * load them, since the sandboxed page has none).
+     */
+    private fun robloStatic(ex: HttpExchange, rel: String) {
+        val h = ex.responseHeaders
+        h.add("X-Content-Type-Options", "nosniff")
+        h.add("Referrer-Policy", "no-referrer")
+        if (rel.isEmpty() || rel == "index.html") {
+            val unlocked = authed(ex) && roblo.isOpen
+            val body = roblo.index(roblo.info(if (unlocked) robloFeatures() else emptyList()), if (unlocked) robloExplorer() else "")
+            h.add("Content-Type", "text/html; charset=utf-8")
+            h.add("Cache-Control", "no-store")
+            h.add("Content-Security-Policy", Roblo.CSP)
+            ex.sendResponseHeaders(200, body.size.toLong()); ex.responseBody.use { it.write(body) }
+            return
+        }
+        val a = roblo.asset(rel) ?: return reply(ex, 404, err("not found"))
+        h.add("Content-Type", a.second)
+        h.add("Access-Control-Allow-Origin", "*")
+        h.add("Cross-Origin-Resource-Policy", "cross-origin")
+        h.add("Cache-Control", if (rel.startsWith("static/frontend/")) "public, max-age=604800, immutable" else "no-cache")
+        ex.sendResponseHeaders(200, a.first.size.toLong()); ex.responseBody.use { it.write(a.first) }
+    }
+
+    /** The wallet request on screen, for the wallet page's sheet; null when none. */
+    private fun robloRequestJson(): Any = when (val r = RobloWallet.request.value) {
+        is RobloWallet.Request.Pay -> JSONObject().put("kind", "pay").put("uuid", r.uuid).put("address", r.address).put("sats", r.sats)
+            .put("order", r.orderRef).put("feeHint", if (r.feeHint.isFinite() && r.feeHint > 0) r.feeHint else JSONObject.NULL)
+        is RobloWallet.Request.Address -> JSONObject().put("kind", "address").put("uuid", r.uuid).put("purpose", r.purpose).put("order", r.orderRef)
+        else -> JSONObject.NULL
+    }
+
+    private fun robloFinish(r: RobloWallet.Request, ok: Boolean, value: String) {
+        RobloWallet.finish(r, ok, value)
+        robloAddresses.remove(r.uuid)
+        robloDrafts.entries.removeIf { it.value == r.uuid }
+    }
+
+    private fun robloRoute(ex: HttpExchange, p: String, b: JSONObject, w: NodeWallet) {
+        // Only the wallet's own page: a request from another site (or from the sandboxed client) is refused.
+        val site = ex.requestHeaders.getFirst("Sec-Fetch-Site")
+        if (site != null && site != "same-origin" && site != "none") return reply(ex, 403, err("not from this page"))
+        val q = ex.requestURI.query.orEmpty()
+        fun qp(k: String) = q.split('&').firstOrNull { it.startsWith("$k=") }?.substringAfter('=').orEmpty()
+        try {
+            when (p) {
+                "/api/roblo/state" -> reply(ex, 200, JSONObject().put("tor", roblo.torSocks != null || roblo.lab).put("torUp", roblo.torUp())
+                    .put("client", roblo.clientTag).put("lab", roblo.lab).put("open", roblo.isOpen)
+                    .put("features", JSONArray(robloFeatures())).put("request", robloRequestJson()))
+                "/api/roblo/open" -> {
+                    check(roblo.isOpen) { "Lock and unlock the wallet once to open Roblosats' storage." }
+                    val id = roblo.open(robloFeatures()) { robloExplorer() }
+                    reply(ex, 200, JSONObject().put("page", id).put("info", roblo.info(robloFeatures())).put("explorer", robloExplorer()))
+                }
+                "/api/roblo/call" -> reply(ex, 200, JSONObject().put("ok", roblo.call(b.getString("page"), b)))
+                "/api/roblo/poll" -> reply(ex, 200, JSONObject().put("events", roblo.poll(qp("page"), 25_000)))
+                "/api/roblo/request" -> reply(ex, 200, JSONObject().put("request", robloRequestJson()))
+                "/api/roblo/cancel" -> {
+                    RobloWallet.request.value?.takeIf { it.uuid == b.optString("uuid") }?.let { robloFinish(it, false, "cancelled") }
+                    reply(ex, 200, ok())
+                }
+                // The coordinator's address and amount, fixed: only the fee (and, if wanted, the coins) are the user's.
+                "/api/roblo/pay/prepare" -> {
+                    val r = RobloWallet.request.value as? RobloWallet.Request.Pay ?: error("Roblosats is not asking for a payment now.")
+                    require(r.uuid == b.optString("uuid")) { "This payment request is no longer open." }
+                    require(mode() == "hot") { "A watch-only wallet can't pay: pay from another wallet." }
+                    val chosen = strs(b.optJSONArray("coins")).toSet()
+                    val d = planSend(w, chosen, RobloWallet.labMainnet(r.address), r.sats, b.getDouble("rate"))
+                    robloDrafts[d.id] = r.uuid
+                    review(ex, w, d)
+                }
+                "/api/roblo/pay/confirm" -> {
+                    val r = RobloWallet.request.value as? RobloWallet.Request.Pay ?: error("Roblosats is not asking for a payment now.")
+                    val d = drafts[b.getString("draft")] ?: error("This review is no longer open: prepare it again.")
+                    require(robloDrafts[d.id] == r.uuid) { "This review is not the one for Roblosats' payment." }
+                    require(RobloWallet.draftMatches(r, d.toAddress, d.amount, (d.recipients.size - 1).coerceAtLeast(0))) {
+                        "The prepared payment does not match the order: nothing will be signed."
+                    }
+                    require(mode() == "hot") { "A watch-only wallet can't pay: pay from another wallet." }
+                    require(Spend.concern(d) == null || b.optBoolean("acceptFee")) { Spend.concern(d)!! }
+                    mixWarnings[d.id]?.let { m -> require(b.optBoolean("acceptMix")) { m } }
+                    requireUnlocked(d)
+                    val sec = recheck(b)
+                    val signed = Spend.sign(sec, d)
+                    val txid = w.broadcast(signed.rawHex).also { w.noteSent(it) }
+                    afterSent(w, d)
+                    drafts.remove(d.id); mixWarnings.remove(d.id)
+                    robloFinish(r, true, txid)
+                    reply(ex, 200, JSONObject().put("txid", txid))
+                }
+                // An address of this wallet for the client (payout, refund, bond return): a fresh one, shown with its path to accept.
+                "/api/roblo/address" -> {
+                    val r = RobloWallet.request.value as? RobloWallet.Request.Address ?: error("Roblosats is not asking for an address now.")
+                    require(r.uuid == b.optString("uuid")) { "This address request is no longer open." }
+                    val (i, a) = robloAddresses[r.uuid] ?: w.next().also { robloAddresses[r.uuid] = it }
+                    reply(ex, 200, JSONObject().put("address", a).put("path", "m/${purposeOf(w.type)}'/0'/0'/0/$i"))
+                }
+                "/api/roblo/address/confirm" -> {
+                    val r = RobloWallet.request.value as? RobloWallet.Request.Address ?: error("Roblosats is not asking for an address now.")
+                    val a = robloAddresses[r.uuid]?.second ?: error("Show the address first.")
+                    require(a == b.optString("address")) { "This is not the address shown." }
+                    robloFinish(r, true, RobloWallet.labOut(a))
+                    reply(ex, 200, ok())
+                }
+                else -> reply(ex, 404, err("not found"))
+            }
+        } catch (e: Roblo.Closed) {
+            reply(ex, 410, err(e.message ?: "closed").put("closed", true))
         }
     }
 
@@ -1002,8 +1146,10 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     }
 
     private fun finishHot(ex: HttpExchange, words: List<String>, passphrase: String, password: String, since: Long?, restored: Boolean) {
-        vault.store(words, passphrase, password)
-        val s = Vault.Secret(words, passphrase)
+        val rk = Vault.newRobloKey()
+        vault.store(words, passphrase, password, rk)
+        val s = Vault.Secret(words, passphrase, rk)
+        roblo.unlocked(rk)
         val created = if (restored) null else runCatching { rpc.height() }.getOrNull()
         saveCfg {
             it.put("mode", "hot").put("type", "P2WPKH").put("accountKey", Spend.accountKey(s, ScriptType.P2WPKH))
@@ -1031,7 +1177,9 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         // A ypub/zpub says its addresses; a plain xpub doesn't, so its type is asked (as the app since 1.2.4).
         val t = if (parsed.scriptType != ScriptType.P2PKH) parsed.scriptType
             else chosenType(b) ?: error("A plain xpub doesn't say which addresses it makes: pick the type your wallet uses.")
-        vault.store(listOf("watch-only"), "", b.getString("password"))
+        val rk = Vault.newRobloKey()
+        vault.store(listOf("watch-only"), "", b.getString("password"), rk)
+        roblo.unlocked(rk)
         saveCfg { it.put("mode", "watch").put("type", t.name).put("accountKey", key) }
         openWallet(b.optLong("since", 0).takeIf { it > 0 }, restored = true)
         newSession(ex)
@@ -1044,6 +1192,9 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             return reply(ex, 403, err("Wrong password."))
         }
         secret = if (mode() == "hot") s else null
+        // ROBLO's store key: in the vault since 0.12.0; a vault from before gets one now (same password).
+        val rk = s.robloKey ?: Vault.newRobloKey().also { k -> vault.store(s.words, s.passphrase, b.getString("password"), k) }
+        roblo.unlocked(rk)
         // Ark runs with the words: it starts (or goes on) once unlocked, and keeps running after a lock.
         if (mode() == "hot") { ark.unlocked(s); runCatching { ensureTaproot(s) } }
         newSession(ex)
@@ -1120,7 +1271,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     })
 
     companion object {
-        const val VERSION = "0.11.0"
+        const val VERSION = "0.12.0"
         /** How far (per branch) a replaced transaction's coins are looked up in this wallet. */
         const val OURS = 400
 

@@ -21,7 +21,12 @@ class Vault(dir: File) {
     private val rounds = 600_000
 
     class WrongPassword : Exception("Wrong password.")
-    class Secret(val words: List<String>, val passphrase: String)
+    /**
+     * [robloKey]: the key of the ROBLO tab's store (robot tokens, the Garage Key), 32 random bytes
+     * in hex, kept here so the same password opens it; null in a vault from before 0.12.0 until
+     * the first unlock adds it.
+     */
+    class Secret(val words: List<String>, val passphrase: String, val robloKey: String? = null)
 
     fun exists(): Boolean = file.exists()
 
@@ -32,18 +37,25 @@ class Vault(dir: File) {
         return SecretKeySpec(raw, "AES")
     }
 
-    fun store(words: List<String>, passphrase: String, password: String) {
+    fun store(words: List<String>, passphrase: String, password: String, robloKey: String? = null) {
         require(password.length >= 8) { "Use a password of at least 8 characters." }
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key(password, salt)) }
-        val plain = JSONObject().put("words", words.joinToString(" ")).put("passphrase", passphrase).toString()
+        val plain = JSONObject().put("words", words.joinToString(" ")).put("passphrase", passphrase)
+            .apply { if (robloKey != null) put("roblo", robloKey) }.toString()
         val ct = c.doFinal(plain.toByteArray())
         val b64 = Base64.getEncoder()
         val tmp = File(file.parentFile, "vault.json.tmp")
         tmp.writeText(JSONObject().put("v", 1).put("kdf", "pbkdf2-sha256").put("rounds", rounds)
             .put("salt", b64.encodeToString(salt)).put("iv", b64.encodeToString(c.iv))
             .put("ct", b64.encodeToString(ct)).toString())
+        tmp.setReadable(false, false); tmp.setReadable(true, true); tmp.setWritable(false, false); tmp.setWritable(true, true)
         tmp.renameTo(file)
+    }
+
+    companion object {
+        /** A new ROBLO store key (32 random bytes, hex). */
+        fun newRobloKey(): String = ByteArray(32).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
     }
 
     fun open(password: String): Secret {
@@ -53,6 +65,6 @@ class Vault(dir: File) {
         c.init(Cipher.DECRYPT_MODE, key(password, b64.decode(o.getString("salt"))), GCMParameterSpec(128, b64.decode(o.getString("iv"))))
         val plain = try { c.doFinal(b64.decode(o.getString("ct"))) } catch (e: AEADBadTagException) { throw WrongPassword() }
         val j = JSONObject(String(plain))
-        return Secret(j.getString("words").split(" "), j.optString("passphrase", ""))
+        return Secret(j.getString("words").split(" "), j.optString("passphrase", ""), j.optString("roblo", "").ifEmpty { null })
     }
 }

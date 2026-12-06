@@ -133,7 +133,7 @@ async function loadWallet() {
 function busy() {
   const a = document.activeElement;
   if (a && a !== document.body && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName)) return true;
-  return !!(S.sheet || C.create || C.join || C.pick || K.sheet || dialogsOpen > 0);
+  return !!(S.sheet || C.create || C.join || C.pick || K.sheet || RB.sheet || dialogsOpen > 0);
 }
 
 function render() {
@@ -142,9 +142,10 @@ function render() {
   if (!S.me) return;
   if (S.me.chain && !S.me.chain.ok) return $app.append(chainView());
   if (!S.me.mode) return $app.append(onboarding());
-  if (!S.me.unlocked) return $app.append(unlockView());
+  if (!S.me.unlocked) { if (typeof placeRoblo === 'function') placeRoblo(); return $app.append(unlockView()); }
   $app.append(walletScreen());
   window.scrollTo(0, y);
+  if (typeof placeRoblo === 'function') placeRoblo();
 }
 
 // ------------------------------------------------------------------ the node's chain
@@ -507,7 +508,7 @@ function aboutDialog() {
 
 function walletScreen() {
   const accent = accentNow();
-  const top = row('', h('div', { class: 'grow row' }, walletSwitch(accent)),
+  const top = h('div', { class: 'row', id: 'roblo-top' }, h('div', { class: 'grow row' }, walletSwitch(accent)),
     tbtn(R(S.showSettings ? '✕' : '⚙'), COLORS.soft, () => toggleSettings(), 'tm', { style: { padding: '8px 6px', fontSize: '18px' } }),
     h('button', { class: 'iconbtn', 'aria-label': 'Close Kilowallet?', onclick: quitDialog }, powerGlyph()),
     hspace(4), h('img', { src: 'logo.png', class: 'logo', width: 34, height: 34, alt: '', onclick: aboutDialog }));
@@ -517,6 +518,8 @@ function walletScreen() {
     parts.push(settingsPanel(accent), isHot() ? hotWordsPanel(accent) : null, spacer(30));
     return h('div', { class: 'screen', style: { '--a': accent } }, parts);
   }
+  // 🤖 ROBLO: the top bar, and the Roblosats client below it (its iframe lives outside this screen).
+  if (RB.on) { const v = robloView(); return h('div', { class: 'screen', style: { '--a': ROBLO_ACCENT } }, parts, v ? [v] : []); }
   // A watch-only wallet stays that: no Ark, no coinjoin (it cannot sign).
   if (!isHot() && S.tab !== 'btc') S.tab = 'btc';
   parts.push(advancedTabs());
@@ -527,9 +530,11 @@ function walletScreen() {
   return h('div', { class: 'screen', style: { '--a': accent } }, parts);
 }
 
-/** The wallet switch (WalletModeSwitch): the server keeps one wallet, so it shows that one. */
+/** The wallet switch (WalletModeSwitch): the server keeps one wallet, so it shows that one, and 🤖 ROBLO (Roblosats) next to it. */
 function walletSwitch(accent) {
-  return h('div', { class: 'wswitch', style: { '--a': accent } }, h('span', { class: 'on' }, isHot() ? '🔥 HOT' : '👁 WATCH'));
+  return h('div', { class: 'wswitch', style: { '--a': RB.on ? ROBLO_ACCENT : accent } },
+    h('span', { class: RB.on ? '' : 'on', onclick: () => { if (RB.on) leaveRoblo(); } }, isHot() ? '🔥 HOT' : '👁 WATCH'),
+    h('span', { class: RB.on ? 'on' : '', onclick: () => { if (!RB.on) enterRoblo(); } }, '🤖 ROBLO'));
 }
 
 /** The power symbol, drawn (some fonts have no ⏻). */
@@ -546,7 +551,7 @@ function powerGlyph() {
 function quitDialog() {
   const d = dialog({ title: 'Lock Kilowallet?', body: [t('The wallet locks: opening it again asks for its password. Your coinjoin rounds and Ark go on running on this server, as they do with the app closed.', 'bs')],
     buttons: [tbtn('CANCEL', COLORS.soft, () => d.close()), tbtn('LOCK', accentNow(), () => {
-      d.close(); api('lock', {}).then(() => { S.me.unlocked = false; S.w = null; S.showSettings = false; render(); }).catch(e => toast(e.message));
+      d.close(); api('lock', {}).then(() => { closeRoblo(); RB.on = false; S.me.unlocked = false; S.w = null; S.showSettings = false; render(); }).catch(e => toast(e.message));
     })] });
 }
 

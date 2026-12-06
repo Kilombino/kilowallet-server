@@ -186,3 +186,7 @@ video.cam { width: 100%; border-radius: 12px; }
 .lM, .btn.lM, .tbtn.lM, .chip.lM { font: 500 12px/1.33 var(--sans); letter-spacing: .5px; }
 .b { font-weight: 700; }
 
+/* 🤖 ROBLO: the Roblosats client's iframe, under the top bar, outside #app (re-renders never reload it). */
+#roblo { position: fixed; left: 0; right: 0; bottom: 0; top: 64px; z-index: 10; background: #000; }
+#roblo iframe { width: 100%; height: 100%; border: 0; display: block; background: #000; }
+.mono { font-family: var(--mono); word-break: break-all; }

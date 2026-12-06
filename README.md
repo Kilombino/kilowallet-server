@@ -84,6 +84,34 @@ path read-only: the directories through Tor with nick authentication (the ones t
 listed), the orderbook, every bond valued on the node. Tests may point `KILOWALLET_JB_DIRECTORY` (and `KILOWALLET_JB_DIRECTORY_ID`) at a regtest
 JoinMarket lab's directory, with a test `KILOWALLET_NETWORK` only.
 
+### 🤖 ROBLO (Roblosats)
+
+The app's ROBLO tab (Kilowallet 1.7.0): the Roblosats client, pinned in the Kilowallet submodule
+(`kilowallet/roblo-client/CLIENT`, the app's own pin). `scripts/fetch-roblo-client.sh` puts it in
+`roblo-bin/` (not in git; built from the pinned Roblosats commit, or copied from a zip you give it)
+and the build refuses it unless its SHA-256 is the pin's.
+
+- The client runs in your browser in a **sandboxed iframe** (`/roblo/`, CSP `sandbox` without
+  `allow-same-origin`): it has an origin of its own, so it can't read or call the wallet's API with
+  your session nor touch the wallet's page, and it has no network of its own. Its bridge
+  (`window.AndroidAppRobosats`) is the app's code running on the server: the wallet page passes the
+  client's calls to `/api/roblo/call` and the answers back (`/api/roblo/poll`, a long poll).
+- Every request and WebSocket goes **through Tor** (`KILOWALLET_TOR_SOCKS`), with a circuit per
+  robot. Roblosats' Clearnet mode is not offered on the server, and addresses of this machine or its
+  network are refused. Without a Tor proxy the tab says so and opens nothing.
+- What the client keeps (robot tokens, the Garage Key, its settings) is
+  `$KILOWALLET_DATA/roblo/store.json` (mode 600), every value sealed with AES-256-GCM under a key
+  kept inside the wallet's vault: it opens with the wallet's password and leaves memory when the
+  wallet locks. Forgetting the wallet deletes it (keep your Garage Key / robot tokens).
+- On-chain bonds and deposits are paid from this wallet in its own sheet (the coordinator's address
+  and amount fixed, the fee yours, the password asked), and payout/refund/bond-return addresses come
+  from it. There is no Lightning node here: Lightning bonds and escrows are paid from another wallet
+  (the client shows the invoice and its QR) and the payout invoice is pasted.
+- One ROBLO page at a time (opening it in another tab closes the first); no background notices.
+
+Tests may set `KILOWALLET_ROBLO_LAB_ZIP` to a regtest lab's client (with a test `KILOWALLET_NETWORK`
+only): the client then reaches nothing but the lab on this machine.
+
 ### Ark
 
 The engine is the app's own: the Paperclip/bark wallet (Rust), as its own process

@@ -16,6 +16,9 @@ import java.io.File
  *   KILOWALLET_TOR_SOCKS  host:port of a SOCKS5 proxy into Tor (Umbrel's or StartOS's): PAY THROUGH
  *                      JOINBLAKET reaches its directory, an onion, through it. Unset or empty: no
  *                      JoinBlaket (the page says Tor is not available)
+ *                      ROBLO (the Roblosats client) goes through the same proxy; without it, ROBLO reaches nothing
+ *   KILOWALLET_ROBLO_LAB_ZIP  tests only, with a test KILOWALLET_NETWORK: a regtest lab's Roblosats client
+ *                      (its coordinator on this machine); the client then reaches nothing but the lab
  *   KILOWALLET_JB_DIRECTORY / KILOWALLET_JB_DIRECTORY_ID  tests only, with a test KILOWALLET_NETWORK:
  *                      a regtest JoinMarket lab's directory (host:port) and its nick-auth id
  *
@@ -42,7 +45,14 @@ fun main() {
     }
     val joinblaket = JoinBlaket(dir, rpc, socks, jbDirectory)
     System.err.println(if (socks != null) "JoinBlaket: Tor through $socks" else "JoinBlaket: no Tor proxy (KILOWALLET_TOR_SOCKS unset): PAY THROUGH JOINBLAKET is off")
-    val web = Web(dir, rpc, port, Web.ArkRpc(env["BITCOIN_RPC_URL"], env["BITCOIN_RPC_USER"], env["BITCOIN_RPC_PASS"], env["BITCOIN_RPC_COOKIE"]), joinblaket)
+    val robloLab = env["KILOWALLET_ROBLO_LAB_ZIP"]?.trim()?.ifEmpty { null }?.let { z ->
+        require(com.kilombino.pyblockwatch.coinjoin.Protocol.NETWORK != "blake2b") { "KILOWALLET_ROBLO_LAB_ZIP needs a test KILOWALLET_NETWORK" }
+        File(z).also { require(it.isFile) { "no file $z" } }
+    }
+    val version = Web::class.java.`package`?.implementationVersion ?: Web.VERSION
+    val roblo = Roblo(dir, socks, robloLab) { version }
+    if (robloLab != null) System.err.println("ROBLO: LAB client $robloLab (reaches the lab only)")
+    val web = Web(dir, rpc, port, Web.ArkRpc(env["BITCOIN_RPC_URL"], env["BITCOIN_RPC_USER"], env["BITCOIN_RPC_PASS"], env["BITCOIN_RPC_COOKIE"]), joinblaket, roblo)
     web.coinjoin.onEvent = { e -> System.err.println("EVENT ${e.title}: ${e.text}") }
     web.start()
     System.err.println("Kilowallet listening on $port, node ${env["BITCOIN_RPC_URL"] ?: "http://127.0.0.1:8332/"}")

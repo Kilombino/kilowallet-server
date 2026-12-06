@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -5,7 +6,7 @@ plugins {
 }
 
 group = "com.kilombino.kilowallet"
-version = "0.11.3"
+version = "0.12.0"
 
 kotlin {
     jvmToolchain(17)
@@ -39,6 +40,17 @@ sourceSets {
             include("com/kilombino/pyblockwatch/coinjoin/JoinBlaketMarket.kt")
             include("com/kilombino/pyblockwatch/chain/ElectrumStub.kt")
             include("com/kilombino/pyblockwatch/data/JamWatchStub.kt")
+            // 🤖 ROBLO (the app since 1.7.0): the Roblosats client's bridge, its network (Tor, a circuit
+            // per robot) and its store, as the app has them; the page is shown by this server's web
+            // (Roblo.kt), the few Android names they touch are stubs in src/main/kotlin/android.
+            include("com/kilombino/pyblockwatch/roblo/RobloBridge.kt")
+            include("com/kilombino/pyblockwatch/roblo/RobloNet.kt")
+            include("com/kilombino/pyblockwatch/roblo/RobloStore.kt")
+            include("com/kilombino/pyblockwatch/roblo/RobloWallet.kt")
+            include("com/kilombino/pyblockwatch/net/HttpLite.kt")
+            include("com/kilombino/pyblockwatch/net/WsClient.kt")
+            include("android/**")
+            include("com/kilombino/pyblockwatch/data/SecretBoxServerStub.kt") // RobloStore.of names it; never used here
         }
     }
     test {
@@ -56,6 +68,12 @@ sourceSets {
             exclude("com/kilombino/pyblockwatch/joinblaket/ChainLookupTest.kt")
             exclude("com/kilombino/pyblockwatch/joinblaket/JoinBlaketLiveTest.kt")
             include("com/kilombino/pyblockwatch/coinjoin/JoinBlaketMarketTest.kt")
+            // ROBLO: the app's own tests of the bridge, its network, store and wallet requests, and the sockets under them.
+            include("com/kilombino/pyblockwatch/roblo/RobloBridgeTest.kt")
+            include("com/kilombino/pyblockwatch/roblo/RobloNetTest.kt")
+            include("com/kilombino/pyblockwatch/roblo/RobloStoreTest.kt")
+            include("com/kilombino/pyblockwatch/roblo/RobloWalletTest.kt")
+            include("com/kilombino/pyblockwatch/net/**")
         }
         resources {
             srcDir("kilowallet/app/src/test/resources")
@@ -79,13 +97,33 @@ tasks.test {
     testLogging { events("failed", "skipped"); exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
 }
 
+// The Roblosats client of the ROBLO tab: pinned in the Kilowallet submodule (roblo-client/CLIENT, the
+// app's own pin), built beforehand into roblo-bin/ by scripts/fetch-roblo-client.sh and checked
+// against that pin here, so the server shows byte for byte the client the app shows.
+val robloPin: Map<String, String> = file("kilowallet/roblo-client/CLIENT").readLines()
+    .filter { '=' in it }.associate { it.substringBefore('=').trim() to it.substringAfter('=').trim() }
+val robloZip = file("roblo-bin/" + robloPin.getValue("file"))
+val verifyRobloClient by tasks.registering {
+    inputs.file(robloZip)
+    doLast {
+        require(robloZip.isFile) { "Missing ${robloZip.path}: run scripts/fetch-roblo-client.sh" }
+        val sha = MessageDigest.getInstance("SHA-256").digest(robloZip.readBytes()).joinToString("") { "%02x".format(it) }
+        require(sha == robloPin.getValue("sha256")) { "${robloZip.name} is $sha, the pin says ${robloPin.getValue("sha256")}" }
+    }
+}
+
 // The web page speaks the app's languages: its translation tables, straight from the Kilowallet submodule.
-tasks.processResources { from("kilowallet/app/src/main/assets/i18n") { into("web/i18n") } }
+tasks.processResources {
+    dependsOn(verifyRobloClient)
+    from("kilowallet/app/src/main/assets/i18n") { into("web/i18n") }
+    from(robloZip) { rename { "roblo-client.zip" } }
+    from("kilowallet/roblo-client/CLIENT") { rename { "roblo-client.pin" } }
+}
 
 // One self-contained jar for the container.
 tasks.register<Jar>("fatJar") {
     archiveFileName.set("kilowallet-server.jar")
-    manifest { attributes["Main-Class"] = "com.kilombino.kilowallet.MainKt" }
+    manifest { attributes("Main-Class" to "com.kilombino.kilowallet.MainKt", "Implementation-Version" to project.version.toString()) }
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from(sourceSets.main.get().output)
     from(configurations.runtimeClasspath.get().map { if (it.isDirectory) it else zipTree(it) })
