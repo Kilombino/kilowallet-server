@@ -118,8 +118,7 @@ function arkBalance(st, accent) {
   const boardM = (st.activity || []).find(a => a.kind === 'move into Ark' && a.confirmations != null);
   return panel(accent,
     row('', label('Your Ark wallet', accent), h('div', { class: 'grow' }), streetEye()),
-    S.street ? t('STREET MODE', 'hm', { style: { color: accent } })
-      : row('bottom wrap', t(R(groupSats(total)), 'dl', { style: { color: accent } }), hspace(8), t('sats', 'tl', { style: { color: accent, opacity: .7, paddingBottom: '6px' } })),
+    balanceFigure(total, accent),
     row('', t(R(street(arkFiat(total) || '≈ –')), 'hs c-main grow'), fiatPicker(accent)),
     b.pendingBoard ? t(R(tr('entering Ark: ') + street(groupSats(b.pendingBoard) + ' sats') + ' · ' + tr(boardM ? `${boardM.confirmations} of ${st.limits.boardConfs} confirmations` : `needs ${st.limits.boardConfs} confirmations`)), 'bs c-warn') : null,
     b.pendingRound ? t(R(tr('in the next round: ') + street(groupSats(b.pendingRound) + ' sats')), 'bs c-warn') : null,

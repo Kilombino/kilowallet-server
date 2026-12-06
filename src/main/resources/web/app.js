@@ -604,6 +604,23 @@ function scanStatus(w, accent) {
     t(R(tr('node wallet: ') + (w.node || '')), 'bs c-faint'));
 }
 
+/**
+ * The balance's big figure, as Kilowallet 1.7.0: in sats (the default, exact, no decimals) or in
+ * BTC (8 decimals), with the other unit on the small line under it and the sats ↔ BTC switch next
+ * to it. Remembered in this browser (kw.balBtc). Only the balance cards; amounts elsewhere stay.
+ */
+function balanceInBtc() { return safeGet('kw.balBtc') === '1'; }
+function balanceFigure(total, accent) {
+  const btc = balanceInBtc();
+  const s = (total / 1e8).toFixed(8), b = decimalComma() ? s.replace('.', ',') : s;
+  return S.street ? t('STREET MODE', 'hm', { style: { color: accent } })
+    : [row('bottom wrap', t(R(btc ? b : groupSats(total)), btc ? 'hm b' : 'dl', { style: { color: accent } }), hspace(8),
+        t(R(btc ? 'BTC' : 'sats'), 'tl', { style: { color: accent, opacity: .7, paddingBottom: '6px' } })),
+      row('', t(R(street(btc ? groupSats(total) + ' sats' : b + ' BTC')), 'bs c-faint grow'),
+        row('gap6', chip('sats', !btc, () => { safeSet('kw.balBtc', null); render(); }, true),
+          chip('BTC', btc, () => { safeSet('kw.balBtc', '1'); render(); }, true)))];
+}
+
 function balanceCard(w, accent) {
   const total = (w.confirmed || 0) + (w.pending || 0);
   const left = Math.max(0, Math.round((S.nextAt - Date.now()) / 1000));
@@ -614,9 +631,7 @@ function balanceCard(w, accent) {
     row('', label('BTC balance', accent), h('div', { class: 'grow' }), streetEye(),
       t(R(left >= 60 ? `↻ ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : `↻ ${left}s`), 'bs c-faint', { id: 'countdown' }), hspace(8), dot(COLORS.good, false, 7)),
     spacer(6),
-    S.street ? t('STREET MODE', 'hm', { style: { color: accent } })
-      : row('bottom wrap', t(R(groupSats(total)), 'dl', { style: { color: accent } }), hspace(8), t('sats', 'tl', { style: { color: accent, opacity: .7, paddingBottom: '6px' } })),
-    t(street(btcAmount(total)), 'bs c-faint'),
+    balanceFigure(total, accent),
     spacer(8),
     row('', t(street('≈ ' + (value || fiatMissing(S.fiat))), 'hs c-main grow'), fiatPicker(accent)),
     w.pending ? [spacer(4), t(street(`unconfirmed: ${groupSats(w.pending)} sats`), 'bs c-warn')] : null,

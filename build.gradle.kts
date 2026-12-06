@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.kilombino.kilowallet"
-version = "0.11.2"
+version = "0.11.3"
 
 kotlin {
     jvmToolchain(17)
@@ -31,6 +31,7 @@ sourceSets {
             include("com/kilombino/pyblockwatch/coinjoin/PoolSession.kt")
             include("com/kilombino/pyblockwatch/coinjoin/Protocol.kt")
             include("com/kilombino/pyblockwatch/coinjoin/RelayClient.kt")
+            include("com/kilombino/pyblockwatch/net/Socks5.kt") // RelayClient's SOCKS5 with isolation (1.7.0)
             include("com/kilombino/pyblockwatch/data/JoinMarket.kt")
             // PAY THROUGH JOINBLAKET (1.6.0): the app's JoinMarket taker, as is, and the market feed of the send screen.
             // Its Electrum lookup is not used here (the node by RPC is): ElectrumStub.kt stands in for the client.
