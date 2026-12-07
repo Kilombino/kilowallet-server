@@ -552,6 +552,22 @@ const WEB_I18N = (() => {
       "Füge den Export aus Jam ein (Einstellungen › In Kilowallet ansehen), um deine JoinMarket-Wallet nur lesend zu beobachten: ihre fünf Töpfe, was sie als Maker verdient hat, und deine Fidelity Bonds, mit einem Hinweis, wenn einer entsperrt wird.",
       "Cola a exportação do Jam (Definições › Ver no Kilowallet) para vigiar a tua carteira JoinMarket, só de leitura: os seus cinco frascos, o que ganhou como maker e os teus fidelity bonds, com um aviso quando um desbloqueia.",
       "粘贴 Jam 的导出（设置 › 在 Kilowallet 中查看），以只读方式监视你的 JoinMarket 钱包：五个罐、作为 maker 的收益以及你的 fidelity bond，并在其解锁时提醒。"],
+    "Pruned node: looking for this wallet's older coins in its UTXO set (a few minutes)…": [
+      "Nodo podado: buscando las monedas antiguas de este monedero en su conjunto de UTXO (unos minutos)…",
+      "Node podat: cercant les monedes antigues d'aquest moneder al seu conjunt d'UTXO (uns minuts)…",
+      "Nœud élagué : recherche des anciennes pièces de ce portefeuille dans son ensemble d'UTXO (quelques minutes)…",
+      "Nodo potato: cerco le monete vecchie di questo portafoglio nel suo insieme di UTXO (qualche minuto)…",
+      "Geprunter Node: suche die älteren Münzen dieser Wallet in seinem UTXO-Set (ein paar Minuten)…",
+      "Nó podado: a procurar as moedas antigas desta carteira no seu conjunto de UTXO (alguns minutos)…",
+      "修剪节点：正在其 UTXO 集中查找此钱包的较早的币（几分钟）…"],
+    "Pruned node: {0} coin(s) received before the blocks it keeps. They count and can be spent; their movements can't be listed.": [
+      "Nodo podado: {0} moneda(s) recibida(s) antes de los bloques que guarda. Cuentan y se pueden gastar; sus movimientos no se pueden listar.",
+      "Node podat: {0} moneda(es) rebuda(es) abans dels blocs que guarda. Compten i es poden gastar; els seus moviments no es poden llistar.",
+      "Nœud élagué : {0} pièce(s) reçue(s) avant les blocs qu'il garde. Elles comptent et peuvent être dépensées ; leurs mouvements ne peuvent pas être listés.",
+      "Nodo potato: {0} moneta/e ricevuta/e prima dei blocchi che conserva. Contano e si possono spendere; i loro movimenti non si possono elencare.",
+      "Geprunter Node: {0} Münze(n), empfangen vor den Blöcken, die er behält. Sie zählen und können ausgegeben werden; ihre Bewegungen können nicht aufgelistet werden.",
+      "Nó podado: {0} moeda(s) recebida(s) antes dos blocos que guarda. Contam e podem ser gastas; os seus movimentos não podem ser listados.",
+      "修剪节点：{0} 枚币是在它保留的区块之前收到的。它们计入余额且可以花费，但无法列出其交易记录。"],
   };
   const langs = ['es', 'ca', 'fr', 'it', 'de', 'pt', 'zh'];
   const out = {};
