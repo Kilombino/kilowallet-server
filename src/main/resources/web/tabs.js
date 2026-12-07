@@ -93,20 +93,56 @@ function wtCoinDialog(c, accent) {
       c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null] });
 }
 
+/**
+ * COINS (1.7.6): the coins of one address together (a pool's payout address gets one per block), as the addresses with
+ * balance showed them. Coins newest first (fewest confirmations); groups in the order of their newest coin.
+ */
+function wtCoinGroups(coins) {
+  const sorted = coins.slice().sort((a, b) => a.confirmations - b.confirmations || (a.path || '').localeCompare(b.path || '') || a.outpoint.localeCompare(b.outpoint));
+  const groups = new Map();
+  for (const c of sorted) { if (!groups.has(c.address)) groups.set(c.address, []); groups.get(c.address).push(c); }
+  return [...groups.entries()];
+}
+
+function wtFolded() { try { return new Set(JSON.parse(sessionStorage.getItem('kw.coinsOpen') || '[]')); } catch { return new Set(); } }
+function wtToggle(addr) {
+  const s = wtFolded(); s.has(addr) ? s.delete(addr) : s.add(addr);
+  try { sessionStorage.setItem('kw.coinsOpen', JSON.stringify([...s])); } catch {}
+  render();
+}
+
+function wtCoinRow(c, accent, inner) {
+  const r = row('rowtap', weight(inner ? t(R(`${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft')
+      : [t(R(shortAddress(c.address)), 'bm c-main'), t(R(`${c.path}  ·  ${tr(wtKind(c))}`), 'bs c-faint')],
+    c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null),
+    col('ae', t(R(street(balAmount(c.value))), 'bm b', { style: { color: accent } }),
+      t(wtConfText(c.confirmations), 'bs', { style: { color: c.confirmations === 0 ? COLORS.warn : c.confirmations >= 6 ? COLORS.good : COLORS.soft } }))).also(() => wtCoinDialog(c, accent));
+  r.style.padding = inner ? '6px 0 6px 16px' : '6px 0';
+  return r;
+}
+
 function wtCoins(w, accent) {
-  // Unconfirmed first, then the newest (fewest confirmations).
-  const coins = (w.coins || []).slice().sort((a, b) => a.confirmations - b.confirmations || (a.path || '').localeCompare(b.path || ''));
+  const coins = w.coins || [];
   if (!coins.length) return explain('No coins yet. Each payment you receive is a coin; it shows here with its address and confirmations.');
+  const groups = wtCoinGroups(coins);
+  const open = wtFolded();
   const shown = wtShown('COINS');
-  const rows = coins.slice(0, shown).map(c => {
-    const r = row('rowtap', weight(t(R(shortAddress(c.address)), 'bm c-main'), t(R(`${c.path}  ·  ${tr(wtKind(c))}`), 'bs c-faint'),
-      c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null),
-      col('ae', t(R(street(balAmount(c.value))), 'bm b', { style: { color: accent } }),
-        t(wtConfText(c.confirmations), 'bs', { style: { color: c.confirmations === 0 ? COLORS.warn : c.confirmations >= 6 ? COLORS.good : COLORS.soft } }))).also(() => wtCoinDialog(c, accent));
+  const rows = [];
+  groups.slice(0, shown).forEach(([addr, cs]) => {
+    if (cs.length === 1) { rows.push(wtCoinRow(cs[0], accent, false)); return; }
+    const isOpen = open.has(addr);
+    const lo = cs[0].confirmations, hi = cs[cs.length - 1].confirmations;
+    const total = cs.reduce((a, c) => a + c.value, 0);
+    const r = row('rowtap', weight(t(R(shortAddress(addr)), 'bm c-main'), t(R(`${cs[0].path}  ·  ${tr(wtKind(cs[0]))}`), 'bs c-faint'),
+      cs.some(c => c.mixed) ? t('🌀 mixed', 'bs c-good') : null, cs.some(c => c.inRound) ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null,
+      t((isOpen ? '▾ ' : '▸ ') + `${cs.length} coins`, 'bs', { style: { color: accent, padding: '2px 0' } })),
+      col('ae', t(R(street(balAmount(total))), 'bm b', { style: { color: accent } }),
+        t(R(lo === hi ? tr(wtConfText(lo)) : `${lo}–${hi} conf`), 'bs', { style: { color: lo === 0 ? COLORS.warn : lo >= 6 ? COLORS.good : COLORS.soft } }))).also(() => wtToggle(addr));
     r.style.padding = '6px 0';
-    return r;
+    rows.push(r);
+    if (isOpen) cs.forEach(c => rows.push(wtCoinRow(c, accent, true)));
   });
-  return [t(R(tr('{0} coins · tap one to copy its address or open it on the explorer').replace('{0}', coins.length)), 'bs c-faint'), spacer(4), rows, wtMore(coins.length - shown, accent, 'COINS')];
+  return [t(R(tr('{0} coins · tap one to copy its address or open it on the explorer').replace('{0}', coins.length)), 'bs c-faint'), spacer(4), rows, wtMore(groups.length - shown, accent, 'COINS')];
 }
 
 // ------------------------------------------------------------------ MINED
@@ -170,6 +206,12 @@ function wtAddresses(w, accent) {
         extra: cs.map(c => t(R(street(balAmount(c.value)) + ' · ' + tr(wtConfText(c.confirmations)) + ` · ${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft')) }));
     r.style.padding = '5px 0';
     out.push(r);
+    // An address with several coins opens to them (1.7.6), as in COINS.
+    if (a.kind === 'funded' && cs.length > 1) {
+      const isOpen = wtFolded().has(a.address);
+      out.push(t((isOpen ? '▾ ' : '▸ ') + `${cs.length} coins`, 'bs rowtap', { style: { color: accent, padding: '0 0 4px' }, onclick: () => wtToggle(a.address) }));
+      if (isOpen) wtCoinGroups(cs).forEach(([, l]) => l.forEach(c => out.push(wtCoinRow(c, accent, true))));
+    }
   });
   out.push(wtMore(list.length - shown, accent, 'ADDRESSES'));
   return out;

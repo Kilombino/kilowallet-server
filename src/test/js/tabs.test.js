@@ -4,8 +4,8 @@ const fs = require('fs'), path = require('path'), assert = require('assert');
 let comma = false;
 const ctx = { decimalComma: () => comma, safeGet: () => null, safeSet: () => {}, S: {}, render: () => {} };
 const src = fs.readFileSync(path.join(__dirname, '../../main/resources/web/tabs.js'), 'utf8');
-const f = new Function(...Object.keys(ctx), src + '\nreturn { compactCount, wtMaturity };');
-const { compactCount, wtMaturity } = f(...Object.values(ctx));
+const f = new Function(...Object.keys(ctx), src + '\nreturn { compactCount, wtMaturity, wtCoinGroups };');
+const { compactCount, wtMaturity, wtCoinGroups } = f(...Object.values(ctx));
 
 assert.strictEqual(compactCount(0), '0'); assert.strictEqual(compactCount(380), '380'); assert.strictEqual(compactCount(999), '999');
 assert.strictEqual(compactCount(1000), '1k'); assert.strictEqual(compactCount(1234), '1.2k'); assert.strictEqual(compactCount(9999), '9.9k');
@@ -28,4 +28,11 @@ assert.ok(Math.max(...fills) <= 0.97 && Math.min(...fills) < 0.2);
 // At its unlock block it is spendable.
 const done = wtMaturity({ height: 100, needed: 100, unlockHeight: 200, confirmations: 101 }, 200);
 assert.ok(done.mature); assert.strictEqual(done.fill, 1); assert.strictEqual(done.pct, '100.0 %');
+// COINS (1.7.6): the coins of one address together, groups by their newest coin, coins newest first.
+const cn = (addr, conf, op) => ({ address: addr, confirmations: conf, outpoint: op + ':0', path: 'm/84\'/0\'/0\'/0/1', value: 1000 });
+const g = wtCoinGroups([cn('pool', 120, 'a'), cn('one', 50, 'b'), cn('pool', 0, 'c'), cn('old', 300, 'd'), cn('pool', 60, 'e'), cn('old', 200, 'f')]);
+assert.deepStrictEqual(g.map(x => x[0]), ['pool', 'one', 'old']);
+assert.deepStrictEqual(g[0][1].map(c => c.outpoint), ['c:0', 'e:0', 'a:0']);
+assert.deepStrictEqual(g[2][1].map(c => c.confirmations), [200, 300]);
+assert.strictEqual(g.reduce((a, x) => a + x[1].length, 0), 6);
 console.log('tabs.test.js OK');
