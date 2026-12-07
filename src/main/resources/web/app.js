@@ -679,7 +679,8 @@ function btcTab(accent) {
   else if (S.sheet === 'receive') parts.push(receiveSheet(accent));
   else parts.push(row('gap8', btn('RECEIVE', { kind: 'soft', grow: true, cls: 'tm', onclick: () => { S.sheet = 'receive'; S.recvIdx = null; render(); } }),
     btn('SEND', { grow: true, cls: 'tm', onclick: () => { S.sheet = 'send'; S.draft = null; S.sent = null; S.psbt = null; S.form = null; render(); } })));
-  parts.push(addressList(w, accent), movementsCard(w, accent));
+  // ACTIVITY · COINS · MINED · ADDRESSES (Kilowallet 1.7.5), in place of the addresses with balance and the movements cards.
+  parts.push(walletTabs(w, accent));
   return parts;
 }
 
@@ -731,7 +732,7 @@ function balanceCard(w, accent) {
     balanceFigure(total, accent),
     spacer(8),
     row('', t(street('≈ ' + (value || fiatMissing(S.fiat))), 'hs c-main grow'), fiatPicker(accent)),
-    w.pending ? [spacer(4), t(street(`unconfirmed: ${groupSats(w.pending)} sats`), 'bs c-warn')] : null,
+    w.pending ? [spacer(4), t(street('unconfirmed: ' + balAmount(w.pending)), 'bs c-warn')] : null,
     maturingLine(w),
     prunedLine(w),
     spacer(10),
@@ -748,10 +749,10 @@ function maturingLine(w) {
   if (!w.immature || !m) return null;
   const open = safeGet('kw.matOpen') === '1';
   const head = h('div', { class: 'row rowtap', onclick: () => { safeSet('kw.matOpen', open ? null : '1'); render(); } },
-    t(street(`Maturing (mined): ${groupSats(w.immature)} sats`), 'bs c-warn grow'), t(R(open ? '▾' : '▸'), 'bs c-warn'));
+    t(street('Maturing (mined): ' + balAmount(w.immature)), 'bs c-warn grow'), t(R(open ? '▾' : '▸'), 'bs c-warn'));
   if (!open) return [spacer(4), head];
   const day = s => new Date(s * 1000).toISOString().slice(0, 10);
-  const coins = (m.coins || []).map(c => col('', t(R(street(`${groupSats(c.value)} sats`)), 'bs c-main'),
+  const coins = (m.coins || []).map(c => col('', t(R(street(balAmount(c.value))), 'bs c-main'),
     t(`⛏ mined reward · matures at block ${c.unlockHeight} (~${day(c.unlockTime)})`, 'bs c-warn')));
   return [spacer(4), head, spacer(4), col('gap6', coins),
     spacer(4), explain('Mined coins can be spent only once they mature: they are not in the balance and SEND cannot use them yet. The dates are an estimate from the pace of recent blocks.')];
@@ -1078,73 +1079,20 @@ function saveContactPrompt(dest, accent) {
 // ---- lists
 
 /** Only the addresses that hold something now, in derivation order, with their coins (AddressList). */
-function addressList(w, accent) {
-  const coins = w.coins || [];
-  if (!coins.length) return null;
-  const by = new Map();
-  for (const c of coins) { if (!by.has(c.address)) by.set(c.address, []); by.get(c.address).push(c); }
-  const pathKey = p => (p || '').split('/').map(x => parseInt(x, 10) || 0);
-  const held = [...by.entries()].sort((a, b) => { const x = pathKey(a[1][0].path), y = pathKey(b[1][0].path); for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; });
-  S.unfolded = S.unfolded || new Set();
-  const confText = c => c.confirmations === 0 ? 'in mempool · 0 conf' : `${c.confirmations} conf` + (c.confirmations >= 6 ? '  ✓' : '');
-  const kind = c => c.change ? 'change' : 'receive';
-  const notes = cs => [cs.some(c => c.mixed) ? t('🌀 mixed', 'bs c-good') : null,
-    cs.some(c => c.inRound) ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null];
-  const open = (addr, cs) => txDetail(null, accent, `${cs[0].path} · ${kind(cs[0])} · ` + street(balAmount(cs.reduce((a, c) => a + c.value, 0))), {
-    kind: 'address', id: addr, extra: cs.map(c => [t(R(street(balAmount(c.value)) + ' · ' + tr(confText(c)) + ` · ${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft'),
-      c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null]) });
-  const coinRow = (addr, c, inner) => row('rowtap', weight(t(R(shortAddress(addr)), 'bm c-main'), t(R(`${c.path}  ·  ${tr(kind(c))}`), 'bs c-faint'), notes([c])),
-    col('ae', t(R(street(balAmount(c.value))), 'bm b', { style: { color: accent } }), t(confText(c), 'bs c-good'))).also(() => open(addr, [c]));
-  const rows = [];
-  held.forEach(([addr, cs]) => {
-    const many = cs.length > 1, isOpen = many && S.unfolded.has(addr);
-    const least = cs.reduce((m, c) => (c.confirmations < m.confirmations ? c : m), cs[0]);
-    const total = cs.reduce((a, c) => a + c.value, 0);
-    const r = row('rowtap', weight(t(R(shortAddress(addr)), 'bm c-main'), t(R(`${cs[0].path}  ·  ${tr(kind(cs[0]))}`), 'bs c-faint'), notes(cs),
-      many ? t(R((isOpen ? '▾ ' : '▸ ') + tr(`${cs.length} coins`)), 'bs', { style: { color: accent, padding: '2px 0' }, onclick: e => {
-        e.stopPropagation(); isOpen ? S.unfolded.delete(addr) : S.unfolded.add(addr); render(); } }) : null),
-      col('ae', t(R(street(balAmount(total))), 'bm b', { style: { color: accent } }),
-        t(confText(least), 'bs', { style: { color: least.confirmations === 0 ? COLORS.warn : least.confirmations >= 6 ? COLORS.good : COLORS.soft } }))).also(() => open(addr, cs));
-    r.style.padding = '6px 0'; rows.push(r);
-    if (isOpen) cs.forEach(c => { const x = coinRow(addr, c, true); x.style.padding = '6px 0 6px 16px'; rows.push(x); });
-  });
-  return panel(accent, label('addresses with balance · confirmations', accent), spacer(4),
-    t('tap an address to copy it or open it on the explorer', 'bs c-faint'), spacer(6), rows);
-}
-
 /**
  * A movement's amount (Kilowallet 1.6.6): "+12 000 sats" received; "−50 000 sats · fee 210" sent, what went
  * to the recipient with the fee apart; "−210 sats · fee only (to your own addresses)"; "−50 210 sats · fee incl."
  * when the fee isn't known (a round with other people's coins).
  */
-function movementAmount(tx) {
-  if (tx.net >= 0) return '+' + groupSats(tx.net) + ' sats';
-  if (tx.fee == null) return '−' + groupSats(-tx.net) + ' sats · ' + tr('fee incl.');
+function movementAmount(tx, inTab) {
+  // In the ACTIVITY tab amounts follow the balance's sats/BTC switch; the fee stays in sats, named after an amount in BTC.
+  const a = v => inTab ? balAmount(v) : groupSats(v) + ' sats';
+  const feeUnit = inTab && balanceInBtc() ? ' sats' : '';
+  if (tx.net >= 0) return '+' + a(tx.net);
+  if (tx.fee == null) return '−' + a(-tx.net) + ' · ' + tr('fee incl.');
   const sent = Math.max(0, -tx.net - tx.fee);
-  return sent === 0 ? '−' + groupSats(tx.fee) + ' sats · ' + tr('fee only (to your own addresses)')
-    : '−' + groupSats(sent) + ' sats · ' + tr('fee ' + groupSats(tx.fee));
-}
-
-/** Movements, newest first, with what was left after each (MovementsCard). */
-function movementsCard(w, accent) {
-  const txs = w.transactions || [];
-  if (!txs.length) return null;
-  const site = explorer().replace(/^https?:\/\//, '');
-  const rows = txs.slice(0, 15).map(tx => {
-    const pending = !tx.confirmations;
-    const right = pending ? col('ae', t('in mempool · 0 conf', 'bs c-warn'), isHot() ? row('', tbtn('⚡ speed up', accent, e => { e.stopPropagation(); bumpDialog(tx, tx.net > 0 ? 'cpfp' : 'rbf', accent); }, 'bs'),
-      tx.net <= 0 ? tbtn('✕ cancel', COLORS.warn, e => { e.stopPropagation(); bumpDialog(tx, 'cancel', accent); }, 'bs') : null) : null)
-      : t(`${tx.confirmations} conf` + (tx.confirmations >= 6 ? '  ✓' : ''), 'bs', { style: { color: tx.confirmations >= 6 ? COLORS.good : COLORS.soft } });
-    const r = row('rowtap', weight(
-      t(R(street(movementAmount(tx))), 'bm', { style: { color: tx.net >= 0 ? COLORS.good : COLORS.main } }),
-      t(street(`(left: ${groupSats(tx.left)} sats)`), 'bs c-soft'),
-      t(R(tx.txid.slice(0, 8) + '…' + tx.txid.slice(-6)), 'bs c-faint')), right).also(() => txDetail(tx, accent));
-    r.style.padding = '3px 0';
-    return r;
-  });
-  return panel(accent, label('movements · confirmations', accent), spacer(8),
-    t(`tap a movement for its details: copy the txid or open it on ${site}`, 'bs c-faint'), spacer(4), rows,
-    txs.length > 15 ? t(`… and ${txs.length - 15} more`, 'bs c-faint') : null);
+  return sent === 0 ? '−' + a(tx.fee) + ' · ' + tr('fee only (to your own addresses)')
+    : '−' + a(sent) + ' · ' + tr('fee ' + groupSats(tx.fee) + feeUnit);
 }
 
 const explorer = () => ((S.w && S.w.settings && S.w.settings.explorer) || (JM.st && JM.st.settings && JM.st.settings.explorer) || 'https://mempool.kilombino.com').replace(/\/$/, '');

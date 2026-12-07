@@ -56,6 +56,8 @@ object Maturity {
             .put("coins", JSONArray(coins.sortedWith(compareBy({ it.maturesAt }, { it.txid }, { it.vout })).map { c ->
                 JSONObject().put("txid", c.txid).put("vout", c.vout).put("value", c.value).put("height", c.height)
                     .put("confirmations", if (tip >= c.height) tip - c.height + 1 else 0)
+                    // The confirmations it needs (100, 6 480 or 25 920 by its block), for MINED's "n of M" and bar.
+                    .put("needed", maturityFor(c.height))
                     .put("unlockHeight", c.maturesAt).put("unlockTime", eta(c.maturesAt, tip, secondsPerBlock, now))
             }))
 

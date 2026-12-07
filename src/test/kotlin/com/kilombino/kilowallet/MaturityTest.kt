@@ -50,6 +50,7 @@ class MaturityTest {
         assertEquals("aa", first.getString("txid")); assertEquals(1, first.getInt("vout"))
         assertEquals(975_000 + 6480, first.getInt("unlockHeight"))
         assertEquals(5_011, first.getInt("confirmations"))
+        assertEquals(6480, first.getInt("needed")) // MINED's "n of M" (1.7.5)
         assertEquals(1_000_000L + (981_480 - 980_010) * 600L, first.getLong("unlockTime"))
         val second = a.getJSONObject(1)
         assertEquals(980_000 + 25920, second.getInt("unlockHeight"))

@@ -332,6 +332,18 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         }.sortedWith(compareBy({ it.confirmations > 0 }, { if (it.confirmations > 0) it.confirmations.toLong() else -it.time }))
     }
 
+    /**
+     * The ADDRESSES tab: this account's receive and change branches as the node's wallet knows them (what was
+     * used, what each address holds now, the next one to hand out). See [AddressBook].
+     */
+    fun book(): Pair<AddressBook.Branch, AddressBook.Branch> {
+        val us = utxos()
+        fun bal(b: Int) = us.filter { it.branch == b }.groupBy { it.index }.mapValues { (_, l) -> l.sumOf { it.value } }
+        val rec = AddressBook.Branch(usedReceive(), bal(0), top(0))
+        val chg = AddressBook.Branch(us.filter { it.branch == 1 }.map { it.index }.toSet(), bal(1), top(1))
+        return rec to chg
+    }
+
     /** Receive index by scriptPubKey (hex): addresses come back with the node's network prefix. */
     private val receiveIndex: Map<String, Int> by lazy { (0..RANGE).associateBy { script(0, it).toHex() } }
 

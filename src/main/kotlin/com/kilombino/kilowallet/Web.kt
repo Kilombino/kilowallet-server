@@ -442,6 +442,15 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         val w = sl.wallet ?: return reply(ex, 409, err("No wallet yet."))
         when (p) {
             "/api/wallet" -> reply(ex, 200, walletJson(sl, w))
+            // ACTIVITY · COINS · MINED · ADDRESSES (1.7.5): the addresses, asked only when that tab opens.
+            "/api/addresses" -> {
+                val newTr = b.optBoolean("taproot") && sl.walletTr != null
+                val accounts = sl.wallets().map { x -> val (r, c) = x.book(); Triple(x === sl.walletTr, r, c) }
+                val byTr = sl.wallets().associateBy { it === sl.walletTr }
+                val slots = AddressBook.slots(accounts, newTr, NodeWallet.GAP)
+                reply(ex, 200, AddressBook.json(slots, { s -> byTr.getValue(s.taproot).address(s.branch, s.index) },
+                    { s -> "m/${purposeOf(byTr.getValue(s.taproot).type)}'/0'/0'/${s.branch}/${s.index}" }))
+            }
             "/api/receive/next" -> {
                 val rw = if (b.optString("type") == "p2tr") sl.walletTr ?: error("Unlock the wallet once to set up its Taproot addresses.") else w
                 val (i, a) = rw.next(); reply(ex, 200, JSONObject().put("index", i).put("address", a).put("type", if (rw.type == ScriptType.P2TR) "p2tr" else "p2wpkh"))
