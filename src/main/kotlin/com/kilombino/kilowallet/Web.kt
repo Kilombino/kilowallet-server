@@ -1081,6 +1081,11 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             "/api/coinjoin/vote" -> { coinjoin.session(b.getString("pool")).vote(b.getBoolean("accept")); reply(ex, 200, ok()) }
             "/api/coinjoin/sign" -> { coinjoin.sign(recheck(b), b.getString("pool")); reply(ex, 200, ok()) }
             "/api/coinjoin/leave" -> { coinjoin.session(b.getString("pool")).leave(); reply(ex, 200, ok()) }
+            // FREE MY COIN: a v6 round over in time stops holding our coins here; nothing is sent (PoolSession.release).
+            "/api/coinjoin/release" -> {
+                require(coinjoin.session(b.getString("pool")).release()) { "This round can't be freed now: it can still finish in time." }
+                reply(ex, 200, ok())
+            }
             "/api/coinjoin/remove" -> { coinjoin.remove(b.getString("pool")); reply(ex, 200, ok()) }
             // The perfect coin for a pool: a payment to a fresh address of this wallet nobody has seen.
             "/api/coinjoin/exact" -> {
@@ -1158,7 +1163,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     }
 
     private fun stateJson(st: PoolSession.State): JSONObject {
-        val plan = runCatching { coinjoin.session(st.poolId).plan() }.getOrNull()
+        // Off the session's lock: start() holds it while it waits on the relay (see PoolSession.planSnapshot).
+        val plan = coinjoin.sessionOrNull(st.poolId)?.planSnapshot
         val people = if (st.round.isNotEmpty()) st.round.size else st.seats.size
         return JSONObject().put("id", st.poolId).put("amount", st.terms.amount).put("feeRate", st.terms.feeRate).put("outputs", st.terms.outputs)
             .put("creator", st.creator).put("private", st.terms.private).put("phase", st.phase.name).put("reason", st.reason).put("confs", st.confs)
@@ -1174,6 +1180,9 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             .put("voteRecorded", st.voteAcked != null && st.voteAcked == st.voteId)
             .put("outputsAcked", st.handedIn.size).put("final", st.terms.async?.final ?: 0)
             .put("reserved", coinjoin.sessionOrNull(st.poolId)?.reserved == true)
+            // Signed and over in time (called off, or the time to sign is over): held until freed by hand ([PoolSession.release]).
+            .put("holdOver", coinjoin.sessionOrNull(st.poolId)?.holdOver == true).put("freed", st.freedAt > 0)
+            .put("calledOff", st.calledOff).put("depth", PoolSession.DEPTH)
             .put("sending", st.terms.v6 && !st.postedSig && coinjoin.sessionOrNull(st.poolId)?.signed == true)
             // A payment through the pool: what it pays, and to whom (only on this server, never announced).
             .put("pay", coinjoin.isPay(st.poolId))

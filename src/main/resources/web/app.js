@@ -698,9 +698,15 @@ function scanStatus(w, accent) {
 /**
  * The balance's big figure, as Kilowallet 1.7.0: in sats (the default, exact, no decimals) or in
  * BTC (8 decimals), with the other unit on the small line under it and the sats ↔ BTC switch next
- * to it. Remembered in this browser (kw.balBtc). Only the balance cards; amounts elsewhere stay.
+ * to it. Remembered in this browser (kw.balBtc). The balance cards and the coin lists next to them (balAmount); other amounts stay in sats.
  */
 function balanceInBtc() { return safeGet('kw.balBtc') === '1'; }
+/** An amount in a list next to the balance (addresses with balance, an address's coins, coin control), in its unit. */
+function balAmount(v) {
+  if (!balanceInBtc()) return groupSats(v) + ' sats';
+  const s = (v / 1e8).toFixed(8);
+  return (decimalComma() ? s.replace('.', ',') : s) + ' BTC';
+}
 function balanceFigure(total, accent) {
   const btc = balanceInBtc();
   const s = (total / 1e8).toFixed(8), b = decimalComma() ? s.replace('.', ',') : s;
@@ -884,14 +890,14 @@ function sendForm(accent) {
     coins.forEach(c => {
       const sel = f.coins.has(c.outpoint);
       kids.push(row('rowtap', h('span', { style: { width: '26px', flex: 'none', color: sel ? accent : COLORS.faint } }, R(sel ? '☑' : '☐')),
-        weight(t(R(`${groupSats(c.value)} sats`), 'bm', { style: { color: sel ? accent : COLORS.main } }),
+        weight(t(R(balAmount(c.value)), 'bm', { style: { color: sel ? accent : COLORS.main } }),
           t(R(shortAddress(c.address) + ' · m/…/' + (c.path || '').split('/').slice(-2).join('/') + (c.confirmations ? '' : ' · 0 conf')), 'bs c-faint'),
           c.mixed || c.inRound ? t([c.mixed ? '🌀 mixed' : null, c.inRound ? 'in a pool waiting for people: sending it leaves that pool' : null].filter(Boolean).join(' · '), 'bs', { style: { color: c.inRound ? COLORS.warn : COLORS.good } }) : null)
       ).also(() => { sel ? f.coins.delete(c.outpoint) : f.coins.add(c.outpoint); drawCoins(); upd(); }));
       kids[kids.length - 1].style.padding = '4px 0';
     });
     if (f.coins.size) {
-      kids.push(t(`selected: ${groupSats(coins.filter(c => f.coins.has(c.outpoint)).reduce((a, c) => a + c.value, 0))} sats`, 'bs', { style: { color: accent } }));
+      kids.push(t(`selected: ${balAmount(coins.filter(c => f.coins.has(c.outpoint)).reduce((a, c) => a + c.value, 0))}`, 'bs', { style: { color: accent } }));
       const byTx = {}; coins.filter(c => f.coins.has(c.outpoint) && c.mixed).forEach(c => { const tx = c.outpoint.split(':')[0]; byTx[tx] = (byTx[tx] || 0) + 1; });
       if (Object.values(byTx).some(n => n > 1)) kids.push(t('Two or more of these coins came out of the same coinjoin round: spending them together links them, and shows they were one person\'s.', 'bs c-warn'));
     }
@@ -1084,11 +1090,11 @@ function addressList(w, accent) {
   const kind = c => c.change ? 'change' : 'receive';
   const notes = cs => [cs.some(c => c.mixed) ? t('🌀 mixed', 'bs c-good') : null,
     cs.some(c => c.inRound) ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null];
-  const open = (addr, cs) => txDetail(null, accent, `${cs[0].path} · ${kind(cs[0])} · ` + street(`${groupSats(cs.reduce((a, c) => a + c.value, 0))} sats`), {
-    kind: 'address', id: addr, extra: cs.map(c => [t(R(street(`${groupSats(c.value)} sats`) + ' · ' + tr(confText(c)) + ` · ${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft'),
+  const open = (addr, cs) => txDetail(null, accent, `${cs[0].path} · ${kind(cs[0])} · ` + street(balAmount(cs.reduce((a, c) => a + c.value, 0))), {
+    kind: 'address', id: addr, extra: cs.map(c => [t(R(street(balAmount(c.value)) + ' · ' + tr(confText(c)) + ` · ${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft'),
       c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null]) });
   const coinRow = (addr, c, inner) => row('rowtap', weight(t(R(shortAddress(addr)), 'bm c-main'), t(R(`${c.path}  ·  ${tr(kind(c))}`), 'bs c-faint'), notes([c])),
-    col('ae', t(R(street(`${groupSats(c.value)} sats`)), 'bm b', { style: { color: accent } }), t(confText(c), 'bs c-good'))).also(() => open(addr, [c]));
+    col('ae', t(R(street(balAmount(c.value))), 'bm b', { style: { color: accent } }), t(confText(c), 'bs c-good'))).also(() => open(addr, [c]));
   const rows = [];
   held.forEach(([addr, cs]) => {
     const many = cs.length > 1, isOpen = many && S.unfolded.has(addr);
@@ -1097,7 +1103,7 @@ function addressList(w, accent) {
     const r = row('rowtap', weight(t(R(shortAddress(addr)), 'bm c-main'), t(R(`${cs[0].path}  ·  ${tr(kind(cs[0]))}`), 'bs c-faint'), notes(cs),
       many ? t(R((isOpen ? '▾ ' : '▸ ') + tr(`${cs.length} coins`)), 'bs', { style: { color: accent, padding: '2px 0' }, onclick: e => {
         e.stopPropagation(); isOpen ? S.unfolded.delete(addr) : S.unfolded.add(addr); render(); } }) : null),
-      col('ae', t(R(street(`${groupSats(total)} sats`)), 'bm b', { style: { color: accent } }),
+      col('ae', t(R(street(balAmount(total))), 'bm b', { style: { color: accent } }),
         t(confText(least), 'bs', { style: { color: least.confirmations === 0 ? COLORS.warn : least.confirmations >= 6 ? COLORS.good : COLORS.soft } }))).also(() => open(addr, cs));
     r.style.padding = '6px 0'; rows.push(r);
     if (isOpen) cs.forEach(c => { const x = coinRow(addr, c, true); x.style.padding = '6px 0 6px 16px'; rows.push(x); });

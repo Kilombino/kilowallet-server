@@ -83,7 +83,8 @@ function coinjoinScreen(accent) {
   if (C.pick) { if (C.join && C.join.pool.private) parts.push(privatePoolPanel(accent)); parts.push(coinPicker(accent)); return parts; }
   if (C.create) { parts.push(C.create.confirm ? createConfirm(accent) : createForm(accent)); return parts; }
   const mine = st.mine || [];
-  const over = p => ['CONFIRMED', 'ABORTED', 'REJECTED'].includes(p.phase);
+  // A round freed by hand (FREE MY COIN) is over for the user: HISTORY, though it is still watched.
+  const over = p => ['CONFIRMED', 'ABORTED', 'REJECTED'].includes(p.phase) || p.freed;
   const active = mine.filter(p => !over(p)), finished = mine.filter(over);
   const waiting = st.waitingExact || [];
   if (C.cjTab == null) C.cjTab = active.length || waiting.length ? 1 : 0;
@@ -192,18 +193,27 @@ function roundCard(p, accent) {
   const open = p.id in C.open ? C.open[p.id] : needsMe(p);
   const status = {
     JOINING: 'Asking to join',
-    OPEN: `Waiting for people · ${p.people}/${p.maxPeers} people · closes at ${hhmm(p.expiresAt)}`,
+    // The countdown at the top right says when it closes; here the fewest people it needs to close.
+    OPEN: `Waiting for people · ${p.people}/${p.maxPeers} people · min. ${p.minPeers}`,
     VOTING: needsMe(p) ? `Closing vote · your answer, by ${hhmm(p.voteDeadline)}` : `Closing vote · ${p.people} people`,
     CLOSING: `Closing · ${p.people} people · collecting outputs`,
-    SIGNING: p.signed && p.v6 && (p.reserved || p.reason) ? 'Signed · coins held until the round resolves' : p.signed ? 'Signed · waiting for the others' : needsMe(p) ? 'Ready to sign' : 'Signing',
+    SIGNING: p.holdOver ? (p.freed ? (p.coins > 1 ? 'Signed · the round stopped · you freed your coins' : 'Signed · the round stopped · you freed your coin')
+        : (p.coins > 1 ? 'Signed · the round stopped · your coins are held' : 'Signed · the round stopped · your coin is held'))
+      : p.signed && p.v6 && (p.reserved || p.reason) ? 'Signed · coins held until the round resolves' : p.signed ? 'Signed · waiting for the others' : needsMe(p) ? 'Ready to sign' : 'Signing',
     BROADCAST: (p.reason || '').startsWith('not sent yet') ? 'Signed · not sent yet, it goes again'
-      : p.confs > 0 ? `Sent · confirmed ${p.confs}/6` : 'Sent · waiting for a block', CONFIRMED: 'Confirmed', ABORTED: 'Cancelled', REJECTED: 'Refused',
+      : p.confs > 0 ? `Sent · confirmed ${p.confs}/${p.depth || 6}` : 'Sent · waiting for a block', CONFIRMED: 'Confirmed', ABORTED: 'Cancelled', REJECTED: 'Refused',
   }[p.phase] || p.phase;
   const pay = p.pay;
-  const where = p.phase === 'BROADCAST' ? (pay ? 'The payment left in the group transaction. Waiting for a block.' : 'Your coin left in the group transaction. Waiting for a block.')
+  // Once in a block, what it waits for is the depth at which the round counts as done.
+  const where = p.phase === 'BROADCAST' ? (p.confs > 0
+      ? (pay ? `The payment left in the group transaction. Waiting for ${p.depth || 6} confirmations.` : `Your coin left in the group transaction. Waiting for ${p.depth || 6} confirmations.`)
+      : (pay ? 'The payment left in the group transaction. Waiting for a block.' : 'Your coin left in the group transaction. Waiting for a block.'))
     : p.phase === 'CONFIRMED' ? (pay ? `Done: paid ${groupSats(p.mixTotal)} sats to the recipients.`
       : p.outputs > 1 ? `Done: your ${p.outputs} mixed coins of ${groupSats(p.amount)} sats are in your wallet.` : `Done: your mixed coin of ${groupSats(p.amount)} sats is in your wallet.`)
-      : ended ? (p.reason || 'ended').replace(/^./, c => c.toUpperCase()) + '. ' + (pay ? 'Nothing was paid: send it normally if you like.' : 'Your coin did not move.')
+      : ended ? (p.reason || 'ended').replace(/^./, c => c.toUpperCase()) + '. ' + (p.freed
+          // Freed by hand (FREE MY COIN) and then spent: it did move, by the user's own choice.
+          ? (p.coins > 1 ? "You had freed your coins; the round's transaction never went out." : "You had freed your coin; the round's transaction never went out.")
+          : pay ? 'Nothing was paid: send it normally if you like.' : 'Your coin did not move.')
         : pay ? 'Not paid yet: the payment goes out when the pool closes.' : 'Your coin is still in your wallet — it hasn\'t left.';
   const deadline = { JOINING: p.expiresAt, OPEN: p.expiresAt, VOTING: p.voteDeadline, CLOSING: p.phaseDeadline, SIGNING: p.phaseDeadline }[p.phase] || 0;
   const leftS = deadline - Math.floor(Date.now() / 1000);
@@ -214,11 +224,38 @@ function roundCard(p, accent) {
     row('', t(R(title), 'tm c-main grow'), h('div', { class: 'tm', style: { color }, 'data-deadline': deadline || null, 'data-arrow': arrow },
       R((deadline > 0 && leftS > 0 ? `${Math.floor(leftS / 3600)}:${String(Math.floor(leftS % 3600 / 60)).padStart(2, '0')}:${String(leftS % 60).padStart(2, '0')} ` : '') + arrow))),
     ended ? null : roundSteps(step, accent),
-    t(status, 'bm', { style: { color } }), spacer(2),
-    t(where, 'bs c-soft'),
+    t(status, 'bm', { style: { color: p.holdOver ? COLORS.warn : color } }), spacer(2),
+    p.holdOver ? null : t(where, 'bs c-soft'),
     timesOf(p) ? t(timesOf(p), 'bs c-faint') : null,
     goes).also(() => { C.open[p.id] = !open; render(); });
-  return panel(color, head, open ? [spacer(8), myPool(p, accent, color)] : null);
+  return panel(color, head, [p.holdOver ? heldRound(p) : null, open ? [spacer(8), myPool(p, accent, color)] : null]);
+}
+
+/**
+ * Kilojoin v6: a round we signed that can no longer finish on time (HeldRound): what happened, how many signatures
+ * came in, that the coins are safe but held, and FREE MY COIN, which only drops the hold here after asking.
+ */
+function heldRound(p) {
+  const many = p.coins > 1;
+  const kids = [t(p.calledOff ? `The round was called off after you signed: ${p.reason}.` : 'The time to sign ended before every signature arrived.', 'bs c-soft')];
+  if (p.planCoins) kids.push(t(`Signatures arrived for ${p.sigs} of ${p.planCoins} coins in the round.`, 'bs c-soft'));
+  kids.push(t(p.freed ? (many ? "You freed your coins: they are in your wallet and you can spend them. If the round's transaction still goes out, it shows here."
+      : "You freed your coin: it is in your wallet and you can spend it. If the round's transaction still goes out, it shows here.")
+    : many ? "Your coins are safe in your wallet, but held: the round's transaction can still go out if the missing signatures arrive. They are free once it confirms, or once a coin of the round is spent elsewhere. To use them now, free them."
+      : "Your coin is safe in your wallet, but held: the round's transaction can still go out if the missing signatures arrive. It is free once it confirms, or once a coin of the round is spent elsewhere. To use it now, free it.",
+    p.freed ? 'bs c-good' : 'bs c-warn'));
+  if (!p.freed) {
+    const label = many ? 'FREE MY COINS' : 'FREE MY COIN';
+    kids.push(spacer(6), btn(label, { kind: 'soft', full: true, color: COLORS.warn, onclick: () => {
+      const d = dialog({ title: many ? 'Free your coins?' : 'Free your coin?', body: [t(p.pay
+        ? "Nothing is sent: the coin just stops being held, and you can spend it. But if the missing signature turns up later and the round's transaction goes out, the payment is made then: don't pay it again another way meanwhile."
+        : "Nothing is sent: the coin just stops being held, and you can spend it. The round's transaction only pays to your own addresses, so if it still goes out later you lose nothing; a payment you make with this coin meanwhile would then fail.", 'bs')],
+      buttons: [tbtn('KEEP IT HELD', COLORS.soft, () => d.close()), tbtn(label, COLORS.warn, async () => {
+        d.close(); await cjAct('coinjoin/release', { pool: p.id }); toast(many ? 'Your coins are free to spend.' : 'Your coin is free to spend.');
+      })] });
+    } }));
+  }
+  return col('', kids);
 }
 
 async function cjAct(path, body) {
@@ -278,7 +315,8 @@ function myPool(p, accent, color) {
         row('gap8', b('ACCEPT', true, () => cjAct('coinjoin/vote', { pool: p.id, accept: true }), true), b('NOT YET', false, () => cjAct('coinjoin/vote', { pool: p.id, accept: false }), true)));
       break;
     case 'SIGNING':
-      if (p.reserved) kids.push(t('Signed, and the time to sign is over without every signature. Your coins stay held: the transaction can still go out if the last signatures arrive. They are free once it confirms, or once a coin of the round is spent elsewhere.', 'bs c-warn'));
+      // A held round's explanation and FREE MY COIN are on the card itself (heldRound).
+      if (p.holdOver) {}
       else if (p.signed && p.v6) kids.push(t(`Signed, and the relay has your signature: you can close the app. Whoever has every signature sends the transaction. (${p.sigs}/${p.planCoins || '?'} coins)`, 'bs c-soft'));
       else if (p.sending) kids.push(t('Signed. Sending your signature to the relay…', 'bs c-soft'));
       else if (p.signed) kids.push(t(`Signed. Waiting for the others (${p.sigs}/${p.planCoins || '?'} coins)…`, 'bs c-soft'));

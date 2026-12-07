@@ -172,13 +172,16 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
      * Rounds still running (a coin of ours is promised to them). A round we signed stays live (Kilojoin v6)
      * past its deadlines until its transaction confirms or one of its coins is spent elsewhere: its coins stay held.
      */
-    fun live(): List<PoolSession.State> = sessions.values.filter { !it.done && it.state.phase != PoolSession.Phase.BROADCAST }.map { it.state }
+    fun live(): List<PoolSession.State> = sessions.values.filter { !it.done && it.state.phase != PoolSession.Phase.BROADCAST && !it.state.inHistory }.map { it.state }
 
     /**
      * Coins promised to a round not over: a normal send must not touch them. A round sent but not seen (its broadcast
      * failed, or it was reorged out) holds them too, every version, until it confirms 6 deep or is given up.
      */
-    fun lockedOutpoints(): Set<String> = sessions.values.filter { !it.done }.flatMap { s -> s.state.seat.coins.map { it.outpoint } }.toSet()
+    fun lockedOutpoints(): Set<String> = sessions.values
+        // A held round the user freed by hand (over in time; its transaction only pays back to this wallet): not any more.
+        .filter { !it.done && !(it.state.phase == PoolSession.Phase.SIGNING && it.freed) }
+        .flatMap { s -> s.state.seat.coins.map { it.outpoint } }.toSet()
 
     /** The wallet is being forgotten: its rounds go with it. */
     fun clear() {
@@ -489,9 +492,9 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
             when (e) {
                 is PoolSession.Event.Changed -> {}
                 is PoolSession.Event.DidAlone -> {}   // the app's way of running on its own; here the events below do it
-                is PoolSession.Event.Welcomed -> emit("Coinjoin: you are in", "$pool · waiting for more people", st.poolId)
+                is PoolSession.Event.Welcomed -> emit("Coinjoin: you are in", "$pool · waiting for more people · min. ${st.terms.minPeers}", st.poolId)
                 is PoolSession.Event.Rejected -> emit("Coinjoin: join refused", e.reason, st.poolId)
-                is PoolSession.Event.Joined -> emit("Coinjoin: someone joined", "$pool · ${e.peers}/${st.terms.maxPeers} people", st.poolId)
+                is PoolSession.Event.Joined -> emit("Coinjoin: someone joined", "$pool · ${e.peers}/${st.terms.maxPeers} people · min. ${st.terms.minPeers}", st.poolId)
                 is PoolSession.Event.CloseRequested -> if (!e.byMe) {
                     if (autoSign) {
                         Thread { runCatching { Thread.sleep(2000); sessions[st.poolId]?.vote(true) } }.start()
@@ -514,11 +517,14 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
                         (if (autoSign) " (the service restarted: unlock Kilowallet to sign)" else ""), st.poolId)
                 }
                 is PoolSession.Event.Broadcast -> { roundKeys.remove(st.poolId); if (!pay) rememberMixed(st.mixScripts.map { it.toHex() }); rescanSoon(e.txid)
-                    emit(if (pay) "Coinjoin sent: the payment left" else "Coinjoin sent", "$pool · ${e.txid}", st.poolId) }
+                    if (st.freedAt > 0) PoolSession.freedWentOutNote(st, sats(st.terms.amount)).let { (t, x) -> emit(t, x, st.poolId) }
+                    else emit(if (pay) "Coinjoin sent: the payment left" else "Coinjoin sent", "$pool · ${e.txid}", st.poolId) }
                 is PoolSession.Event.Confirmed -> { if (!pay) rememberMixed(st.mixScripts.map { it.toHex() }); rescanSoon(e.txid)
                     emit(if (pay) "Coinjoin confirmed: paid" else "Coinjoin confirmed", "$pool · ${e.txid}", st.poolId) }
                 is PoolSession.Event.Aborted -> { roundKeys.remove(st.poolId)
-                    emit("Coinjoin cancelled", "$pool · ${e.reason}. " + (if (pay) "Nothing was paid: send it normally if you like." else "Your coin did not move."), st.poolId) }
+                    // A round freed by hand ends quietly: the user already let it go.
+                    if (st.freedAt == 0L) emit("Coinjoin cancelled", "$pool · ${e.reason}. " +
+                        (if (pay) "Nothing was paid: send it normally if you like." else "Your coin did not move."), st.poolId) }
                 is PoolSession.Event.ExpiringSoon -> emit("Coinjoin: under an hour left",
                     "$pool · ${e.peers}/${st.terms.maxPeers} people, enough to mix. It expires in ${e.minutes} min: ask to close now.", st.poolId)
             }
