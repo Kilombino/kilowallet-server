@@ -12,8 +12,19 @@ phone, that reads the chain straight from your own node — no Electrum server.
   SeedSigner), are written down and optionally checked back before the wallet exists. Where the app
   asks for the fingerprint, the page asks for the wallet's password.
 
+- **Three wallets, as the app** (since 0.13.0): 🔥 HOT (it signs), 👁 WATCH (an xpub; it sends by
+  PSBT) and 🫙 JM, your Jam (JoinMarket) wallet read-only from Jam's `kilowallet-jm:v1:` export: its
+  five jars and their coins, the movements of the jars you open, what it earned as a maker (the app's
+  `JamLedger`) and its fidelity bonds with their state, value and alerts (7 days before unlocking,
+  unlocked, no longer counting: StartOS notifications, Telegram, the page). A switch at the top, one
+  password and one vault for the three; each its own node wallet. A server with one wallet from
+  before 0.13.0 keeps it as it is (a watch-only one moves to the WATCH slot, same node wallet).
+  ROBLO pays from the hot wallet whichever is on screen; its addresses come from the one on screen.
 - **One person, one node.** The node gets a *watch-only* descriptor wallet (the account key only,
-  no private keys), which tracks history, the mempool and balances, pruned node included.
+  no private keys), which tracks history, the mempool and balances, pruned node included: no
+  txindex needed. On a pruned node a restored or imported wallet also gets the coins it received
+  before the node's prune height, from its UTXO set (`scantxoutset`, once): they count and can be
+  spent; only their movements can't be listed.
 - **Mined coins still maturing** (the node's `getbalances` `immature`) are not in the balance and
   never spendable; `/api/wallet` gives `immature` and `maturing` (each coin from `listsinceblock`,
   category `immature`, looked up once per tip and only when there are any: height, `unlockHeight` =

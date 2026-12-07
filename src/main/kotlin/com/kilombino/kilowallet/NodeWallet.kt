@@ -121,7 +121,7 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         val info = rpc.call("getblockchaininfo") as JSONObject
         val from = maxOf(minH - 6, if (info.optBoolean("pruned")) info.optInt("pruneheight") else 0)
         val hash = rpc.call("getblockhash", from) as String
-        return (rpc.call("getblockheader", hash) as JSONObject).getLong("time") - 7200
+        return clampSince(rpc, (rpc.call("getblockheader", hash) as JSONObject).getLong("time") - 7200)
     }
 
     /**
@@ -152,13 +152,14 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         if (exists) return
         rpc.call("createwallet", name, true, true, "", false, true, true) // no keys, blank, descriptors, load on startup
         val req = JSONArray()
+        val from = rescanFrom?.let { clampSince(rpc, it) }
         for (b in 0..1) req.put(JSONObject().put("desc", withChecksum(desc(b))).put("range", JSONArray().put(0).put(RANGE))
-            .put("timestamp", rescanFrom ?: "now").put("internal", b == 1).put("active", false))
+            .put("timestamp", from ?: "now").put("internal", b == 1).put("active", false))
         rpc.call("importdescriptors", req, timeoutMs = 3_600_000, wallet = name)
     }
 
     /** Look back again for older history (a restored wallet on an unpruned node). Slow. */
-    fun rescan(fromHeight: Int) { rpc.call("rescanblockchain", fromHeight, timeoutMs = 6 * 3_600_000, wallet = name) }
+    fun rescan(fromHeight: Int) { rpc.call("rescanblockchain", maxOf(fromHeight, pruneHeight(rpc) ?: 0), timeoutMs = 6 * 3_600_000, wallet = name) }
 
     /**
      * What the node's wallet holds: [confirmed] and [pending] can be spent (and are the balance);
@@ -168,8 +169,87 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
 
     fun balance(): Balance {
         val m = (rpc.call("getbalances", wallet = name) as JSONObject).let { it.optJSONObject("mine") ?: it.getJSONObject("watchonly") }
-        return Balance(sats(m.getDouble("trusted")), sats(m.getDouble("untrusted_pending")), sats(m.optDouble("immature", 0.0)))
+        return Balance(sats(m.getDouble("trusted")) + olderCoins().sumOf { it.value }, sats(m.getDouble("untrusted_pending")), sats(m.optDouble("immature", 0.0)))
     }
+
+    // ------------------------------------------------------------------ a pruned node: coins older than its blocks
+
+    private val olderFile = File(dir, "older-coins.json")
+    @Volatile private var olderScanning = false
+
+    /**
+     * A pruned node has no blocks below its prune height, so a wallet restored or watched on it (its
+     * rescan can't start any earlier) never learns of coins it received before that. They are still
+     * in the node's UTXO set: one scantxoutset of this wallet's descriptors finds them (in the
+     * background, once per wallet; [rescanOlder] again), kept in older-coins.json with what signing
+     * needs (value, branch, index), and each is checked with gettxout every time, so a spent one goes.
+     * Their movements can't be listed (the blocks are gone); they count in the balance and can be
+     * spent like any other coin. Nothing on an unpruned node.
+     */
+    fun olderCoins(): List<Utxo> {
+        if (pruneHeight(rpc) == null) return emptyList()
+        if (!olderFile.exists()) { startOlderScan(); return emptyList() }
+        val o = runCatching { JSONObject(olderFile.readText()).optJSONObject(name) }.getOrNull() ?: run { startOlderScan(); return emptyList() }
+        val known = runCatching { (rpc.call("listunspent", 0, 9_999_999, JSONArray(), true, wallet = name) as JSONArray)
+            .let { a -> (0 until a.length()).map { a.getJSONObject(it).let { u -> u.getString("txid") + ":" + u.getInt("vout") } }.toSet() } }.getOrDefault(emptySet())
+        val a = o.optJSONArray("coins") ?: return emptyList()
+        return (0 until a.length()).mapNotNull { k ->
+            val c = a.getJSONObject(k)
+            val op = c.getString("txid") + ":" + c.getInt("vout")
+            OLDER[op] = c.getLong("value") to script(c.getInt("branch"), c.getInt("index"))
+            if (op in known) return@mapNotNull null // the node's wallet sees it after all
+            val out = runCatching { rpc.txOut(c.getString("txid"), c.getInt("vout")) }.getOrNull() ?: return@mapNotNull null
+            Utxo(c.getString("txid"), c.getInt("vout"), c.getLong("value"), out.optInt("confirmations"), c.getInt("branch"), c.getInt("index"), type)
+        }
+    }
+
+    /** Whether the one-time look for older coins is still going. */
+    val olderPending: Boolean get() = olderScanning
+
+    fun rescanOlder() { synchronized(this) { if (olderFile.exists()) runCatching { val o = JSONObject(olderFile.readText()); o.remove(name); olderFile.writeText(o.toString()) } }; startOlderScan() }
+
+    @Synchronized private fun startOlderScan() {
+        if (olderScanning) return
+        olderScanning = true
+        Thread {
+            try {
+                val desc = JSONArray()
+                for (b in 0..1) desc.put(JSONObject().put("desc", desc(b)).put("range", RANGE))
+                var r: JSONObject? = null
+                // One scan at a time on the node: another one (another wallet's) going means wait.
+                for (i in 0 until 60) {
+                    r = runCatching { rpc.call("scantxoutset", "start", desc, timeoutMs = 3_600_000) as JSONObject }.getOrNull()
+                    if (r != null) break
+                    Thread.sleep(20_000)
+                }
+                val u = r?.getJSONArray("unspents") ?: return@Thread
+                val by = HashMap<String, Pair<Int, Int>>()
+                for (b in 0..1) for (i in 0..RANGE) by[script(b, i).toHex()] = b to i
+                val coins = JSONArray()
+                for (k in 0 until u.length()) {
+                    val x = u.getJSONObject(k)
+                    val (b, i) = by[x.getString("scriptPubKey")] ?: continue
+                    coins.put(JSONObject().put("txid", x.getString("txid")).put("vout", x.getInt("vout")).put("value", sats(x.getDouble("amount")))
+                        .put("height", x.optInt("height")).put("branch", b).put("index", i))
+                    bump(b, i + 1)
+                }
+                synchronized(this) {
+                    val o = runCatching { JSONObject(olderFile.readText()) }.getOrDefault(JSONObject())
+                    o.put(name, JSONObject().put("coins", coins).put("at", r.optInt("height")))
+                    val tmp = File(dir, "older-coins.json.tmp"); tmp.writeText(o.toString()); tmp.renameTo(olderFile)
+                }
+                System.err.println("[$name] pruned node: ${coins.length()} coin(s) found in the UTXO set")
+            } catch (e: Exception) {
+                System.err.println("[$name] pruned node: the look for older coins failed: ${e.message}")
+            } finally { olderScanning = false }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /** A previous output (a coin this wallet spent): from its transaction, or, a pruned node's older coin, from what the scan kept. */
+    fun prevOut(txid: String, vout: Int): com.kilombino.pyblockwatch.crypto.TxParse.Out =
+        runCatching { com.kilombino.pyblockwatch.crypto.TxParse.parse(rawTx(txid)).outputs[vout] }.getOrElse { e ->
+            OLDER["$txid:$vout"]?.let { (v, sp) -> com.kilombino.pyblockwatch.crypto.TxParse.Out(v, sp) } ?: throw e
+        }
 
     @Volatile private var maturingCache: Pair<String, List<Maturity.Coin>>? = null
 
@@ -189,7 +269,9 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         return l
     }
 
-    fun utxos(): List<Utxo> {
+    fun utxos(): List<Utxo> = (walletUtxos() + olderCoins()).sortedByDescending { it.value }
+
+    private fun walletUtxos(): List<Utxo> {
         val by = scripts()
         val r = rpc.call("listunspent", 0, 9_999_999, JSONArray(), true, wallet = name) as JSONArray
         return (0 until r.length()).mapNotNull { k ->
@@ -232,7 +314,16 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
             val maturing = if (!t.optBoolean("generated")) 0L else t.optJSONArray("details")?.let { d ->
                 (0 until d.length()).map { d.getJSONObject(it) }.filter { it.optString("category") == "immature" }.sumOf { sats(it.getDouble("amount")) }
             } ?: 0L
-            val tx = Tx(txid, sats(t.getDouble("amount")) + maturing - (fee ?: 0), t.optInt("confirmations"), t.optLong("time"), fee)
+            // A pruned node's older coins spent here: the node's wallet never knew them, so it counts
+            // only what came back (the change); what they were worth leaves the wallet too.
+            var olderIn = 0L; var olderFee: Long? = null
+            if (fee == null && OLDER.isNotEmpty()) runCatching {
+                val p = com.kilombino.pyblockwatch.crypto.TxParse.parse(t.getString("hex"))
+                val ins = p.inputs.map { OLDER["${it.txid}:${it.vout}"]?.first }
+                olderIn = ins.filterNotNull().sum()
+                if (ins.all { it != null } && ins.isNotEmpty()) olderFee = olderIn - p.outputs.sumOf { it.value }
+            }
+            val tx = Tx(txid, sats(t.getDouble("amount")) + maturing - (fee ?: 0) - olderIn, t.optInt("confirmations"), t.optLong("time"), fee ?: olderFee)
             if (tx.confirmations >= 6 && maturing == 0L) txCache[txid] = tx
             tx
         }.filter { t ->
@@ -262,16 +353,56 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         }.toSet()
     }
 
-    fun rawTx(txid: String): String = rpc.call("getrawtransaction", txid) as String
+    /**
+     * A transaction's hex. getrawtransaction finds it only in the mempool or with txindex; a pruned
+     * node (or one without txindex) still has every transaction of its own wallets, so those are
+     * asked next: this wallet first, then the server's other node wallets (the other account).
+     */
+    fun rawTx(txid: String): String {
+        runCatching { return rpc.call("getrawtransaction", txid) as String }
+        val others = runCatching { (rpc.call("listwallets") as JSONArray).toList().map { it.toString() } }.getOrDefault(emptyList())
+            .filter { it != name && it.startsWith("kilowallet") }
+        for (wn in listOf(name) + others)
+            runCatching { return (rpc.call("gettransaction", txid, true, wallet = wn) as JSONObject).getString("hex") }
+        throw Rpc.RpcError(-5, "The node does not have transaction $txid (no txindex, and it is not one of this wallet's).")
+    }
+    /** The fee of [txid] while it is in the mempool, in sats; null when it is not there. */
+    fun mempoolFee(txid: String): Long? = runCatching {
+        sats((rpc.call("getmempoolentry", txid) as JSONObject).getJSONObject("fees").getDouble("base"))
+    }.getOrNull()
     fun broadcast(hex: String): String = rpc.call("sendrawtransaction", hex) as String
 
     companion object {
+        /** Older coins of a pruned node seen by any of this server's wallets: outpoint → (value, script), for a replacement. */
+        val OLDER = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, ByteArray>>()
         /** Set for a regtest/testnet node (KILOWALLET_NETWORK not "blake2b"): tests only. */
         @Volatile var testnet = false
         const val GAP = 20
         const val RANGE = 999
 
         fun sats(btc: Double): Long = Math.round(btc * 1e8)
+
+        /** The lowest block a pruned node still has, or null when it is not pruned. */
+        fun pruneHeight(rpc: Rpc): Int? = runCatching {
+            val info = rpc.call("getblockchaininfo") as JSONObject
+            if (info.optBoolean("pruned")) info.optInt("pruneheight") else null
+        }.getOrNull()
+
+        /**
+         * A rescan start the node can serve: a pruned node has no blocks below its prune height,
+         * and a rescan reaching into them fails ("Rescan failed … pruning"). The node starts 2 hours
+         * (TIMESTAMP_WINDOW) before the time given, so the floor is the time of a block safely above
+         * the prune height plus those 2 hours. Unpruned: unchanged.
+         */
+        fun clampSince(rpc: Rpc, since: Long): Long {
+            val ph = pruneHeight(rpc) ?: return since
+            return runCatching {
+                val tip = rpc.height()
+                val h = minOf(tip, ph + 12)
+                val t = (rpc.call("getblockheader", rpc.call("getblockhash", h) as String) as JSONObject).getLong("time")
+                maxOf(since, t + 7200 + 600)
+            }.getOrDefault(since)
+        }
 
         fun toVersion(key: String, v: Int): String {
             val raw = Base58.decodeChecked(key)

@@ -131,7 +131,7 @@ object Spend {
     fun bump(w: NodeWallet, txid: String, rate: Double, ours: Map<String, Pair<Int, Int>>, types: Map<String, ScriptType> = emptyMap()): Draft {
         val tx = TxParse.parse(w.rawTx(txid))
         val inputs = tx.inputs.map { i ->
-            val prev = TxParse.parse(w.rawTx(i.txid)).outputs[i.vout]
+            val prev = w.prevOut(i.txid, i.vout)
             val h = com.kilombino.pyblockwatch.crypto.Hashes.run { prev.scriptPubKey.toHex() }
             val (b, idx) = ours[h]
                 ?: error("This transaction spends coins that are not in this wallet: it can't be replaced from here.")
@@ -163,7 +163,7 @@ object Spend {
                backTo: (ScriptType) -> NodeWallet): Draft {
         val tx = TxParse.parse(w.rawTx(txid))
         val inputs = tx.inputs.map { i ->
-            val prev = TxParse.parse(w.rawTx(i.txid)).outputs[i.vout]
+            val prev = w.prevOut(i.txid, i.vout)
             val h = com.kilombino.pyblockwatch.crypto.Hashes.run { prev.scriptPubKey.toHex() }
             val (b, idx) = ours[h]
                 ?: error("This transaction spends coins that are not in this wallet: it can't be cancelled from here.")
@@ -185,7 +185,10 @@ object Spend {
         val raw = w.rawTx(txid)
         val tx = TxParse.parse(raw)
         val parentVsize = TxParse.vsize(raw)
-        val parentFee = tx.inputs.sumOf { i -> TxParse.parse(w.rawTx(i.txid)).outputs[i.vout].value } - tx.outputs.sumOf { it.value }
+        // The parent is in the mempool: its fee from there (its inputs may be someone else's, which a
+        // node without txindex can't look up); else from its inputs.
+        val parentFee = w.mempoolFee(txid)
+            ?: (tx.inputs.sumOf { i -> w.prevOut(i.txid, i.vout).value } - tx.outputs.sumOf { it.value })
         val ours = utxos.filter { it.txid == txid }
         require(ours.isNotEmpty()) { "This transaction has no unspent output of this wallet to speed it up with." }
         val (changeIndex, to) = w.peekChange()

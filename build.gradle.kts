@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "com.kilombino.kilowallet"
-version = "0.12.1"
+version = "0.13.0"
 
 kotlin {
     jvmToolchain(17)
@@ -34,6 +34,10 @@ sourceSets {
             include("com/kilombino/pyblockwatch/coinjoin/RelayClient.kt")
             include("com/kilombino/pyblockwatch/net/Socks5.kt") // RelayClient's SOCKS5 with isolation (1.7.0)
             include("com/kilombino/pyblockwatch/data/JoinMarket.kt")
+            // 🫙 JAM (the app's third wallet): its jar coins and maker earnings, the app's JamLedger as is;
+            // the few Scanner names it reads are in src/main/kotlin/.../data/ScannerStub.kt.
+            include("com/kilombino/pyblockwatch/data/JamLedger.kt")
+            include("com/kilombino/pyblockwatch/data/ScannerStub.kt")
             // PAY THROUGH JOINBLAKET (1.6.0): the app's JoinMarket taker, as is, and the market feed of the send screen.
             // Its Electrum lookup is not used here (the node by RPC is): ElectrumStub.kt stands in for the client.
             include("com/kilombino/pyblockwatch/joinblaket/**")

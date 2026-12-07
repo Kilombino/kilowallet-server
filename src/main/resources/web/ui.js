@@ -3,7 +3,7 @@
 // No inline handlers anywhere: the page's CSP forbids them.
 'use strict';
 
-const COLORS = { btc: '#F7931A', cj: '#278BF5', ark: '#E5484D', good: '#34D399', warn: '#FFC53D', bad: '#FF5D5D',
+const COLORS = { btc: '#F7931A', cj: '#278BF5', ark: '#E5484D', jam: '#2EC4B6', good: '#34D399', warn: '#FFC53D', bad: '#FF5D5D',
   main: '#D0DCEC', soft: '#9CB0C8', faint: '#5C7090', ink: '#000000' };
 
 class Raw { constructor(s) { this.s = String(s); } }

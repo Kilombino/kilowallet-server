@@ -16,7 +16,9 @@ function safeGet(k) { try { return localStorage.getItem(k); } catch { return nul
 function safeSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch {} }
 
 async function api(path, body) {
-  const r = await fetch('/api/' + path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  // The wallet on screen goes with every call (hot, watch-only or JAM), so two tabs on different wallets don't mix.
+  const hd = S.view ? { 'X-KW-View': S.view } : {};
+  const r = await fetch('/api/' + path, body === undefined ? { headers: hd } : { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, hd), body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({ error: 'bad answer from the server' }));
   if (r.status === 401) { S.me.unlocked = false; render(); throw new Error('locked'); }
   if (r.status === 503 && j.chain) { S.me.chain = j.chain; render(); throw new Error(j.chain.title); }
@@ -25,8 +27,16 @@ async function api(path, body) {
 }
 
 /** The accent of the part of the wallet on screen: BTC orange, Ark red (as the app's top bar). */
-const accentNow = () => S.tab === 'ark' ? COLORS.ark : COLORS.btc;
-const isHot = () => S.me && S.me.mode === 'hot';
+const accentNow = () => S.view === 'jam' ? COLORS.jam : S.tab === 'ark' ? COLORS.ark : COLORS.btc;
+/** The wallet on screen is the hot one (the switch at the top: 🔥 HOT, 👁 WATCH, 🫙 JM). */
+const isHot = () => !!(S.me && S.view === 'hot' && S.me.wallets && S.me.wallets.hot);
+const hasWallet = id => !!(S.me && S.me.wallets && S.me.wallets[id]);
+/** S.me from the server, and the wallet on screen with it. */
+async function loadState() {
+  S.me = await api('state');
+  if (S.me.view) S.view = S.me.view; else S.view = null;
+  return S.me;
+}
 const street = s => (S.street ? tr('STREET MODE') : s);
 
 // ------------------------------------------------------------------ fiat (Fiat.kt)
@@ -95,14 +105,14 @@ function fiatField(satsField, onSats, style) {
 
 async function boot() {
   await i18nInit();
-  S.me = await api('state');
+  await loadState();
   if (S.me.unlocked) await loadWallet().catch(() => {});
   render();
   // While the node is not known to be on the BLAKE2b chain, keep asking: the page opens by itself once it is.
   setInterval(async () => {
     if (!S.me || !S.me.chain || S.me.chain.ok) return;
-    const me = await api('state').catch(() => null); if (!me) return;
-    S.me = me; if (me.chain.ok && me.unlocked) await loadWallet().catch(() => {});
+    const me = await loadState().catch(() => null); if (!me) return;
+    if (me.chain.ok && me.unlocked) await loadWallet().catch(() => {});
     render();
   }, 20000);
   // The balance card counts down to the next look, as the app's "↻ 0:29".
@@ -122,6 +132,14 @@ async function boot() {
 window.addEventListener('load', () => boot().catch(e => { $app.replaceChildren(h('div', { class: 'screen' }, panel(COLORS.bad, t(e.message, 'bs c-bad')))); }));
 
 async function loadWallet() {
+  if (S.view === 'jam') {
+    // 🫙 JAM: its own view (jam.js); the BTC wallets' page state stays as it was.
+    JM.st = await api('jam');
+    S.nextAt = Date.now() + REFRESH * 1000;
+    if (!loadWallet.done && JM.st.settings) S.street = JM.st.settings.streetDefault !== false;
+    loadWallet.done = true;
+    return;
+  }
   S.w = await api('wallet');
   S.nextAt = Date.now() + REFRESH * 1000;
   if (!C.st) loadCoinjoin().catch(() => {});
@@ -142,6 +160,9 @@ function render() {
   if (!S.me) return;
   if (S.me.chain && !S.me.chain.ok) return $app.append(chainView());
   if (!S.me.mode) return $app.append(onboarding());
+  if (!S.me.unlocked) { S.setup = null; }
+  // Adding the hot wallet beside a watch-only or JAM one: the same dice, backup and restore screens.
+  if (S.me.unlocked && S.setup) return $app.append(onboarding());
   if (!S.me.unlocked) { if (typeof placeRoblo === 'function') placeRoblo(); return $app.append(unlockView()); }
   $app.append(walletScreen());
   window.scrollTo(0, y);
@@ -161,7 +182,7 @@ function chainView() {
   const c = S.me.chain;
   const wait = c.state === 'syncing' || c.state === 'unreachable';
   const col_ = wait ? COLORS.warn : COLORS.bad;
-  const again = () => api('state').then(async me => { S.me = me; if (me.chain.ok && me.unlocked) await loadWallet().catch(() => {}); render(); }).catch(e => toast(e.message));
+  const again = () => loadState().then(async me => { if (me.chain.ok && me.unlocked) await loadWallet().catch(() => {}); render(); }).catch(e => toast(e.message));
   return h('div', { class: 'screen wide' }, spacer(40), header(),
     panel(col_, label('Your node', col_), spacer(8), t(c.title, 'bm', { style: { color: col_ } }), spacer(4), explain(c.message), spacer(10),
       btn('CHECK AGAIN', { kind: 'soft', full: true, cls: 'tm', onclick: again })));
@@ -184,12 +205,12 @@ function onboarding() {
   }), 'bs', { style: { alignSelf: 'flex-start' } }) : null;
   const watchBtn = btn('WATCH IT', { full: true, cls: 'tm', color: COLORS.btc, disabled: !canWatch(), onclick: async () => {
     let pw;
-    try { pw = await askPassword('Protect your wallet', 'Choose the password that opens it on this server', { repeat: true, label: 'new password (8+)', autocomplete: 'new-password', note: PASSWORD_NOTE }); } catch { return; }
+    try { pw = await newWalletPassword('Protect your wallet', 'Choose the password that opens it on this server'); } catch { return; }
     await setupDone(api('setup/watch', { password: pw, key: ks.text.trim(), type: ks.type }));
   } });
   drawType();
   return h('div', { class: 'screen wide' }, spacer(40), header(
-    explain('This server holds one wallet: a HOT wallet you spend from, or a WATCH-ONLY one that only looks at another wallet. Its coins are read from your own node.')),
+    explain('This server holds up to three wallets, as the app: a HOT wallet you spend from, a WATCH-ONLY one that only looks at another wallet, and your Jam (JoinMarket) wallet, read-only. Start with one; add the others later from the switch at the top. Their coins are read from your own node.')),
     panel(COLORS.btc, label('Hot wallet'), spacer(8),
       explain('Create a wallet you can send from. Its seed is generated on THIS server — roll real dice, SeedSigner-style — and stored encrypted, unlocked only by your password when you spend. Native SegWit (bc1q) by default.'),
       spacer(10),
@@ -197,17 +218,27 @@ function onboarding() {
         btn('RESTORE', { kind: 'soft', grow: true, cls: 'tm', color: COLORS.main, onclick: () => { S.setup = 'restore'; S.restore = null; render(); window.scrollTo(0, 0); } }))),
     panel(COLORS.btc, label('Watch-only wallet', COLORS.btc), spacer(8),
       explain('Paste an extended PUBLIC key (xpub/ypub/zpub) to watch balances. It holds no keys: to send, it hands a PSBT to a separate signer. Careful: an xpub reveals every address you will ever use — keep it like a bank statement.'),
-      spacer(10), key, kType, scan, spacer(10), watchBtn));
+      spacer(10), key, kType, scan, spacer(10), watchBtn),
+    jamOnboardingPanel());
+}
+
+/**
+ * The password for a new wallet: the first one on this server chooses it; another one (beside a
+ * watch-only or JAM wallet) joins the same vault and asks for that same password.
+ */
+function newWalletPassword(title, sub) {
+  if (S.me && S.me.mode) return askPassword('Your wallet password', 'The same password opens all your wallets on this server');
+  return askPassword(title, sub, { repeat: true, label: 'new password (8+)', autocomplete: 'new-password', note: PASSWORD_NOTE });
 }
 const PASSWORD_NOTE = 'It encrypts the wallet on this server and is asked again before every send, as the app asks for your fingerprint. There is no way to recover it: keep it with your backup.';
 
 async function setupDone(req) {
   try {
     const r = await req;
-    S.me = await api('state'); S.setup = null; S.seed = null; S.watchKey = null;
+    await loadState(); S.setup = null; S.seed = null; S.watchKey = null; S.showSettings = false; S.tab = 'btc'; S.w = null;
     await loadWallet().catch(() => {});
     await loadCoinjoin().catch(() => {});
-    if (S.me.mode === 'hot' && C.st && !C.st.enabled && !safeGet('kw.cjAsked')) S.askCoinjoin = true;
+    if (S.view === 'hot' && C.st && !C.st.enabled && !safeGet('kw.cjAsked')) S.askCoinjoin = true;
     render(); window.scrollTo(0, 0);
     return r;
   } catch (e) { toast(e.message); }
@@ -350,7 +381,7 @@ function seedBackup() {
 async function createHot() {
   const st = S.seed;
   let pw;
-  try { pw = await askPassword('Protect your seed', 'Choose the password that encrypts and stores it', { repeat: true, label: 'new password (8+)', autocomplete: 'new-password', note: PASSWORD_NOTE }); } catch { return; }
+  try { pw = await newWalletPassword('Protect your seed', 'Choose the password that encrypts and stores it'); } catch { return; }
   const r = await setupDone(api('setup/new', { password: pw, words: st.words.join(' '), passphrase: st.passphrase }));
   if (r) safeSet('kw.cjAsked', null);
 }
@@ -400,7 +431,7 @@ function restoreScreen() {
     const ws = st.words.map(w => w.trim().toLowerCase());
     if (ws.some(w => !BIP39.includes(w))) { err.textContent = tr('Fill in every word with a BIP-39 word.'); return; }
     let pw;
-    try { pw = await askPassword('Protect your seed', 'Choose the password that encrypts and stores it', { repeat: true, label: 'new password (8+)', autocomplete: 'new-password', note: PASSWORD_NOTE }); } catch { return; }
+    try { pw = await newWalletPassword('Protect your seed', 'Choose the password that encrypts and stores it'); } catch { return; }
     const since = st.since ? Math.floor(new Date(st.since + 'T00:00:00Z').getTime() / 1000) : 0;
     await setupDone(api('setup/restore', { password: pw, words: ws.join(' '), passphrase: st.passphrase, since }));
   } });
@@ -485,15 +516,14 @@ function restoreScreen() {
 function unlockView() {
   const f = field({ label: 'password', type: 'password', size: 'bl', autocomplete: 'current-password', cls: 'onink', onenter: () => go() });
   const err = t('', 'bs c-bad');
-  const go = () => api('unlock', { password: f.input.value }).then(async () => { S.me = await api('state'); await loadWallet().catch(e => toast(e.message)); render(); })
+  const go = () => api('unlock', { password: f.input.value }).then(async () => { await loadState(); await loadWallet().catch(e => toast(e.message)); render(); })
     .catch(e => { err.textContent = tr(e.message); });
   setTimeout(() => f.input.focus(), 0);
   return h('div', { class: 'screen wide' }, spacer(40), header(),
     panel(COLORS.btc, label('Unlock your wallet'), spacer(8),
-      explain(isHotMode() ? 'Your hot wallet is on this server, encrypted: its password opens it here, as your fingerprint does in the app.' : 'Your watch-only wallet is on this server: its password opens it here.'),
+      explain(hasWallet('hot') ? 'Your hot wallet is on this server, encrypted: its password opens it here, as your fingerprint does in the app.' : 'Your watch-only wallet is on this server: its password opens it here.'),
       f, err, spacer(10), btn('UNLOCK', { full: true, cls: 'tm', onclick: go })));
 }
-const isHotMode = () => S.me && S.me.mode === 'hot';
 
 function aboutDialog() {
   const d = dialog({ title: R(`Kilowallet ${S.me && S.me.version || ''}`), body: [
@@ -514,6 +544,7 @@ function walletScreen() {
     hspace(4), h('img', { src: 'logo.png', class: 'logo', width: 34, height: 34, alt: '', onclick: aboutDialog }));
   const parts = [spacer(28), top];
   if (S.askCoinjoin) setTimeout(askCoinjoinOnce, 0);
+  if (S.view === 'jam' && !RB.on) return jamScreen(parts);
   if (S.showSettings) {
     parts.push(settingsPanel(accent), isHot() ? hotWordsPanel(accent) : null, spacer(30));
     return h('div', { class: 'screen', style: { '--a': accent } }, parts);
@@ -530,11 +561,66 @@ function walletScreen() {
   return h('div', { class: 'screen', style: { '--a': accent } }, parts);
 }
 
-/** The wallet switch (WalletModeSwitch): the server keeps one wallet, so it shows that one, and 🤖 ROBLO (Roblosats) next to it. */
+/**
+ * The wallet switch (WalletModeSwitch), as the app: 🔥 HOT, 👁 WATCH, 🫙 JM (Jam, read-only) and
+ * 🤖 ROBLO. The one on screen says its name, the others only their emoji. A wallet not set up yet
+ * opens its setup (create or restore; the xpub to watch; Jam's export).
+ */
 function walletSwitch(accent) {
+  const seg = (id, label, on, onclick) => h('span', { class: on ? 'on' : '', title: label, onclick }, on ? label : label.split(' ')[0]);
   return h('div', { class: 'wswitch', style: { '--a': RB.on ? ROBLO_ACCENT : accent } },
-    h('span', { class: RB.on ? '' : 'on', onclick: () => { if (RB.on) leaveRoblo(); } }, isHot() ? '🔥 HOT' : '👁 WATCH'),
-    h('span', { class: RB.on ? 'on' : '', onclick: () => { if (!RB.on) enterRoblo(); } }, '🤖 ROBLO'));
+    seg('hot', '🔥 HOT', !RB.on && S.view === 'hot', () => switchTo('hot')),
+    seg('watch', '👁 WATCH', !RB.on && S.view === 'watch', () => switchTo('watch')),
+    seg('jam', '🫙 JM', !RB.on && S.view === 'jam', () => switchTo('jam')),
+    h('span', { class: RB.on ? 'on' : '', onclick: () => { if (!RB.on) enterRoblo(); } }, RB.on ? '🤖 ROBLO' : '🤖'));
+}
+
+/** To another wallet of the switch: the server remembers it; one not set up yet opens its setup. */
+async function switchTo(id) {
+  if (RB.on) leaveRoblo();
+  if (!hasWallet(id)) return id === 'hot' ? addHotDialog() : id === 'watch' ? addWatchDialog() : jamImportDialog(false);
+  if (S.view === id) return render();
+  try { await api('wallets/select', { view: id }); } catch (e) { return toast(e.message); }
+  S.view = id; S.showSettings = false; S.sheet = null; S.draft = null; S.form = null; S.tab = 'btc';
+  S.w = null; JM.st = null; render();
+  await loadWallet().catch(e => toast(e.message));
+  render(); window.scrollTo(0, 0);
+}
+
+/** 🔥 HOT not set up yet: create one (dice) or restore one from its words, with this server's password. */
+function addHotDialog() {
+  const d = dialog({ title: 'Hot wallet', body: [
+    t('A wallet you can send from, beside the ones you have here. Its seed is generated on THIS server — roll real dice, SeedSigner-style — and stored encrypted under the same password as your other wallets.', 'bs'),
+    t('Your other wallets stay as they are: switch between them at the top.', 'bs c-faint')],
+  buttons: [tbtn('CANCEL', COLORS.soft, () => d.close()),
+    tbtn('RESTORE', COLORS.main, () => { d.close(); S.setup = 'restore'; S.restore = null; render(); window.scrollTo(0, 0); }),
+    tbtn('NEW (DICE)', COLORS.btc, () => { d.close(); S.setup = 'dice'; S.rolls = ''; S.strength = 128; render(); window.scrollTo(0, 0); })] });
+}
+
+/** 👁 WATCH not set up yet (WatchWalletSetup): the extended public key of the wallet to watch. */
+function addWatchDialog() {
+  const ks = { text: '', type: '' };
+  const kType = h('div', { class: 'col' });
+  const err = t('', 'bs c-bad');
+  const go = tbtn('WATCH IT', COLORS.faint, async () => {
+    if (!canWatch()) return;
+    let pw; try { pw = await askPassword('Your wallet password', 'The same password opens all your wallets on this server'); } catch { return; }
+    try { await api('setup/watch', { password: pw, key: ks.text.trim(), type: ks.type }); } catch (e) { err.textContent = tr(e.message); return; }
+    d.close(); await setupDone(Promise.resolve(true));
+  });
+  const canWatch = () => !!(ks.text.trim() && (ks.type || !xpubNeedsType(ks.text)));
+  const upd = () => { go.style.color = canWatch() ? COLORS.btc : COLORS.faint; };
+  const drawType = () => { kType.replaceChildren(...[].concat(xpubTypeChoice(ks, COLORS.btc, drawType) || [])); upd(); };
+  const key = field({ label: 'xpub / ypub / zpub', area: true, cls: 'ondlg', oninput: v => { ks.text = v; err.textContent = ''; drawType(); } });
+  const scan = hasCamera() ? tbtn('📷  Scan a QR', COLORS.btc, () => scanQr(v => {
+    const m = /(?:[xyz]pub)[1-9A-HJ-NP-Za-km-z]+/.exec(v); ks.text = m ? m[0] : v.trim(); key.input.value = ks.text; drawType();
+  }), 'bs') : null;
+  const d = dialog({ title: 'Watch another wallet', body: [
+    t('Watch-only is a SECOND wallet, apart from your hot wallet: paste the extended public key (xpub / ypub / zpub) of another wallet to see its balance and get fresh addresses to receive. It holds no keys: to send (BTC), it hands a PSBT to a separate signer such as Bitcoin Knots.', 'bs'),
+    t('One watch-only wallet at most. Your hot wallet stays as it is: switch back any time at the top.', 'bs c-faint'),
+    key, kType, scan, err],
+  buttons: [tbtn('CANCEL', COLORS.soft, () => d.close()), go] });
+  drawType();
 }
 
 /** The power symbol, drawn (some fonts have no ⏻). */
@@ -631,7 +717,7 @@ function balanceCard(w, accent) {
   const left = Math.max(0, Math.round((S.nextAt - Date.now()) / 1000));
   const value = fiatOf(total);
   const usedCount = (w.receive ? w.receive.index : 0) + (w.receiveTr ? w.receiveTr.index : 0);
-  const type = (S.me.mode === 'watch' ? w.type : (isHot() && safeGet('kw.recvTr') === '1' && w.taproot) ? 'P2TR' : 'P2WPKH');
+  const type = (S.view === 'watch' ? w.type : (isHot() && safeGet('kw.recvTr') === '1' && w.taproot) ? 'P2TR' : 'P2WPKH');
   return panel(accent,
     row('', label('BTC balance', accent), h('div', { class: 'grow' }), streetEye(),
       t(R(left >= 60 ? `↻ ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : `↻ ${left}s`), 'bs c-faint', { id: 'countdown' }), hspace(8), dot(COLORS.good, false, 7)),
@@ -641,6 +727,7 @@ function balanceCard(w, accent) {
     row('', t(street('≈ ' + (value || fiatMissing(S.fiat))), 'hs c-main grow'), fiatPicker(accent)),
     w.pending ? [spacer(4), t(street(`unconfirmed: ${groupSats(w.pending)} sats`), 'bs c-warn')] : null,
     maturingLine(w),
+    prunedLine(w),
     spacer(10),
     t(`${usedCount} used addresses · height ${w.height || 0}`, 'bs c-soft'),
     t(SCRIPT_TYPES[type] ? `${SCRIPT_TYPES[type][0]} — ${SCRIPT_TYPES[type][1]}` : '', 'bs c-faint'),
@@ -662,6 +749,17 @@ function maturingLine(w) {
     t(`⛏ mined reward · matures at block ${c.unlockHeight} (~${day(c.unlockTime)})`, 'bs c-warn')));
   return [spacer(4), head, spacer(4), col('gap6', coins),
     spacer(4), explain('Mined coins can be spent only once they mature: they are not in the balance and SEND cannot use them yet. The dates are an estimate from the pace of recent blocks.')];
+}
+/**
+ * A pruned node (it keeps only recent blocks): coins this wallet got before them are found in the
+ * node's UTXO set; they count and can be spent, but their movements can't be listed.
+ */
+function prunedLine(w) {
+  if (w.pruned == null) return null;
+  const o = w.older || {};
+  if (o.pending) return [spacer(4), t('Pruned node: looking for this wallet\'s older coins in its UTXO set (a few minutes)…', 'bs c-warn')];
+  if (!o.count) return null;
+  return [spacer(4), t(`Pruned node: ${o.count} coin(s) received before the blocks it keeps. They count and can be spent; their movements can't be listed.`, 'bs c-soft')];
 }
 const SCRIPT_TYPES = { P2PKH: ['Legacy', "Addresses that start with 1. Bitcoin's original format."], P2SH_P2WPKH: ['Nested SegWit', 'Addresses that start with 3. SegWit wrapped for older wallets.'],
   P2WPKH: ['Native SegWit', 'Addresses that start with bc1q. The most widely used.'], P2TR: ['Taproot', 'Addresses that start with bc1p. The newest, and cheaper to spend.'] };
@@ -1043,7 +1141,7 @@ function movementsCard(w, accent) {
     txs.length > 15 ? t(`… and ${txs.length - 15} more`, 'bs c-faint') : null);
 }
 
-const explorer = () => ((S.w && S.w.settings && S.w.settings.explorer) || 'https://mempool.kilombino.com').replace(/\/$/, '');
+const explorer = () => ((S.w && S.w.settings && S.w.settings.explorer) || (JM.st && JM.st.settings && JM.st.settings.explorer) || 'https://mempool.kilombino.com').replace(/\/$/, '');
 const explorerChosen = () => safeGet('kw.explorerChosen') === '1';
 
 /**
@@ -1062,13 +1160,13 @@ function txDetail(tx, accent, statusText, o) {
     const own = field({ label: 'your explorer (https://…)', cls: 'ondlg' });
     const save = tbtn('SAVE AND OPEN', COLORS.faint, () => {
       const u = own.input.value.trim().replace(/\/$/, '');
-      api('settings', { explorer: u }).then(s => { S.w.settings = s; safeSet('kw.explorerChosen', '1'); openIt(u); d.close(); }).catch(e => toast(e.message));
+      api('settings', { explorer: u }).then(s => { if (S.w) S.w.settings = s; if (JM.st) JM.st.settings = s; safeSet('kw.explorerChosen', '1'); openIt(u); d.close(); }).catch(e => toast(e.message));
     });
     save.disabled = true;
     own.input.addEventListener('input', () => { const u = own.input.value.trim(); const ok = u.startsWith('https://') || (u.startsWith('http://') && u.includes('.onion')); save.disabled = !ok; save.style.color = ok ? accent : COLORS.faint; });
     confirmBox.replaceChildren(t(`This opens an EXTERNAL block explorer: the site sees which ${kind === 'address' ? 'address' : 'transaction'} you look up (and so which addresses are yours). Use your own if you run one; it is saved and this will not be asked again. You can change it in settings.`, 'bs c-warn'),
       own, save, tbtn(R(tr("USE KILOMBINO'S ({0})").replace('{0}', 'mempool.kilombino.com')), COLORS.soft, () => {
-        api('settings', { explorer: 'https://mempool.kilombino.com' }).then(s => { S.w.settings = s; safeSet('kw.explorerChosen', '1'); openIt('https://mempool.kilombino.com'); d.close(); }).catch(e => toast(e.message));
+        api('settings', { explorer: 'https://mempool.kilombino.com' }).then(s => { if (S.w) S.w.settings = s; if (JM.st) JM.st.settings = s; safeSet('kw.explorerChosen', '1'); openIt('https://mempool.kilombino.com'); d.close(); }).catch(e => toast(e.message));
       }));
   };
   const statusEl = t(status, 'bs', { style: { color: accent } });
@@ -1201,7 +1299,7 @@ function settingsPanel(accent) {
       row('', tbtn('save', accent, () => {
         const u = exp.input.value.trim().replace(/\/$/, '');
         if (!(u.startsWith('https://') || (u.startsWith('http://') && u.includes('.onion')))) { msg.textContent = tr('use an https:// address (http:// only for .onion)'); return; }
-        api('settings', { explorer: u }).then(s => { S.w.settings = s; safeSet('kw.explorerChosen', '1'); msg.textContent = tr('saved'); }).catch(e => toast(e.message));
+        api('settings', { explorer: u }).then(s => { if (S.w) S.w.settings = s; if (JM.st) JM.st.settings = s; safeSet('kw.explorerChosen', '1'); msg.textContent = tr('saved'); }).catch(e => toast(e.message));
       }, 'bs'), tbtn('default', COLORS.soft, () => api('settings', { explorer: 'https://mempool.kilombino.com' }).then(s => { S.w.settings = s; exp.input.value = s.explorer; msg.textContent = tr('back to default'); }).catch(e => toast(e.message)), 'bs')),
       msg);
   }
@@ -1226,7 +1324,7 @@ function settingsPanel(accent) {
     spacer(10),
     settingRow('Prices in your currency', 'From mempool.kilombino.com: it sees this server asking, nothing about your wallet.', sw(st.prices !== false, v => set('prices', v))),
     spacer(10), passwordChange(accent));
-  parts.push(spacer(14), switchWalletButton(accent), forgetButton(accent),
+  parts.push(spacer(14), forgetButton(accent),
     t(R(`Kilowallet server ${S.me.version} · ` + tr('updates come from the StartOS or Umbrel store')), 'bs c-faint'));
   return panel(accent, parts);
 }
@@ -1248,21 +1346,28 @@ function passwordChange(accent) {
   }, 'bs'));
 }
 
-function forgetDialog(accent, thenSetup) {
-  const hot = isHot();
+function forgetDialog(accent, thenSetup, which) {
+  which = which || S.view;
+  const hot = which === 'hot';
   const st = { words: !hot };
   const body = h('div', { class: 'col gap8' });
   const go = tbtn(thenSetup ? 'GO ON' : 'FORGET', COLORS.faint, async () => {
     if (!st.words) return;
     let pw; try { pw = await askPassword('Forget this wallet', hot ? 'Its seed is deleted from this server' : 'It is removed from this server'); } catch { return; }
     d.close();
-    api('forget', { password: pw }).then(async () => { S.me = await api('state'); S.w = null; S.showSettings = false; S.tab = 'btc'; S.setup = null; render(); window.scrollTo(0, 0); }).catch(e => toast(e.message));
+    api('forget', { password: pw, wallet: which }).then(async () => {
+      await loadState(); S.w = null; JM.st = null; S.showSettings = false; S.tab = 'btc'; S.setup = null;
+      if (S.me.unlocked) await loadWallet().catch(() => {});
+      render(); window.scrollTo(0, 0);
+    }).catch(e => toast(e.message));
   });
   const draw = () => {
     body.replaceChildren(
       t(thenSetup ? 'Creating or restoring another spending wallet REPLACES this one\'s seed on this server. The coins stay on-chain, but the only way back to them is your recovery words (and passphrase, if it has one). Without them, the money is lost.'
         : hot ? 'This DELETES the wallet\'s seed from this server. The coins stay on-chain, but the only way back to them is your recovery words (and passphrase, if it has one). Without them, the money is lost.'
-          : 'This removes the watch-only wallet from this server. Nothing on-chain changes; you can add the xpub again.', 'bs'),
+          : which === 'jam' ? 'Only this server stops watching it. Nothing changes in Jam, and the coins stay where they are. You can import it again.'
+            : 'This removes the watch-only wallet from this server. Nothing on-chain changes; you can add the xpub again.', 'bs'),
+      (S.me.mode && Object.values(S.me.wallets || {}).filter(Boolean).length > 1) ? t('Your other wallets on this server stay, with the same password.', 'bs c-faint') : null,
       hot ? t('Before that: have your recovery words written on paper, the safest backup there is. This wallet\'s coinjoin rounds must be over, and its Ark wallet is set aside (not deleted) on this server.', 'bs c-warn') : null,
       hot ? checkLine(st.words, 'I have my recovery words written down', COLORS.bad, () => { st.words = !st.words; draw(); }) : null);
     go.style.color = st.words ? COLORS.bad : COLORS.faint; go.disabled = !st.words;
@@ -1271,11 +1376,8 @@ function forgetDialog(accent, thenSetup) {
   const d = dialog({ title: thenSetup ? 'Switch to another wallet?' : 'Forget this wallet?', body: [body],
     buttons: [tbtn(thenSetup ? 'STAY' : 'KEEP IT', COLORS.soft, () => d.close()), go] });
 }
-function switchWalletButton(accent) {
-  return btn(isHot() ? 'SWITCH / NEW WALLET' : 'CREATE A DIFFERENT HOT WALLET', { kind: 'soft', full: true, cls: 'tm', onclick: () => forgetDialog(accent, true) });
-}
 function forgetButton(accent) {
-  return tbtn('forget this wallet', COLORS.bad, () => forgetDialog(accent, false), 'bs', { style: { alignSelf: 'flex-start' } });
+  return tbtn(isHot() ? 'forget the hot wallet' : 'forget the watch-only wallet', COLORS.bad, () => forgetDialog(accent, false), 'bs', { style: { alignSelf: 'flex-start' } });
 }
 
 /** The recovery words, at the very end of settings (HotWordsPanel). */

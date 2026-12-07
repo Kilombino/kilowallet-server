@@ -145,8 +145,10 @@ function payRoblo(r) {
   const draw = () => {
     const parts = [t('To (the coordinator\'s address, fixed)', 'bs c-faint'), t(R(groups4(r.address)), 'bs mono'),
       t(R(`Amount: ${groupSats(r.sats)} sats (fixed)`), 'bm')];
-    if (!isHot()) parts.push(t('A watch-only wallet can\'t pay: pay it from another wallet with the QR code or address Roblosats shows.', 'bs c-soft'));
+    // Always paid from the hot wallet (as the app), whichever wallet is on screen.
+    if (!hasWallet('hot')) parts.push(t('A watch-only wallet can\'t pay: pay it from another wallet with the QR code or address Roblosats shows.', 'bs c-soft'));
     else if (!st.review) {
+      if (!isHot()) parts.push(t('It is paid from your hot wallet.', 'bs c-soft'));
       const f = field({ label: 'fee rate, sat/vB', value: st.rate, oninput: v => { st.rate = v; } });
       parts.push(f);
     } else {
@@ -159,7 +161,7 @@ function payRoblo(r) {
     parts.push(err);
     body.replaceChildren(...parts);
     btns.replaceChildren(tbtn('CANCEL', COLORS.soft, () => close(false)),
-      !isHot() ? null : !st.review ? tbtn('REVIEW', a, review) : tbtn('CONFIRM & SIGN', a, confirm));
+      !hasWallet('hot') ? null : !st.review ? tbtn('REVIEW', a, review) : tbtn('CONFIRM & SIGN', a, confirm));
   };
   const btns = h('div', { class: 'row gap8' });
   const review = async () => {
@@ -193,7 +195,7 @@ async function addressRoblo(r) {
   const d = dialog({ title: 'Use this address for Roblosats?', dismiss: false, body: [
     t(R(orderText(r.order) + (what ? ' · ' + what : '')), 'bs c-soft'),
     t(R(groups4(x.address)), 'bm mono'),
-    t(R('Derivation: ' + x.path + ' · ' + (isHot() ? 'your hot wallet' : 'your watch-only wallet')), 'bs c-faint')],
+    t(R('Derivation: ' + x.path + ' · ' + tr(x.wallet === 'watch' ? 'your watch-only wallet' : 'your hot wallet')), 'bs c-faint')],
     buttons: [tbtn('CANCEL', COLORS.soft, () => { robloCancel(r); d.close(); RB.sheet = null; }),
       tbtn('USE IT', a, async () => {
         try { await api('roblo/address/confirm', { address: x.address }); d.close(); RB.sheet = null; } catch (e) { toast(e.message); }

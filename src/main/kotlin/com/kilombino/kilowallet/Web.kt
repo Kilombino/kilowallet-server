@@ -38,20 +38,41 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     private val cfgFile = File(dir, "config.json")
     @Volatile private var secret: Vault.Secret? = null
     @Volatile private var token: String? = null
-    @Volatile private var wallet: NodeWallet? = null
     /**
-     * A hot wallet's Taproot (BIP-86) account, next to its own (BIP-84): a second watch-only wallet
-     * in the node, set up at the first unlock after 0.3.0. Its coins count in the balance, can be
-     * spent with the others and join Taproot pools.
+     * One of the BTC wallets, as the app's: 🔥 HOT (its words in the vault; it signs) or 👁 WATCH (an
+     * account key only; it sends by PSBT). Since 0.13.0 the server holds both at once, with 🫙 JAM
+     * (a Jam export, [JamWallet]) as the third, under the same vault and password, and the page
+     * switches between them as the app does.
      */
-    @Volatile private var walletTr: NodeWallet? = null
-    private fun wallets(): List<NodeWallet> = listOfNotNull(wallet, walletTr)
-    /** The account whose coins are of [t] (null if this wallet has none of that type). */
-    private fun walletFor(t: ScriptType): NodeWallet? = wallets().firstOrNull { it.type == t }
-    private fun walletOf(u: NodeWallet.Utxo): NodeWallet = walletFor(u.type) ?: wallet!!
-    @Volatile private var walletError: String? = null
-    @Volatile private var importing = false
+    private class Slot(val id: String) {
+        @Volatile var wallet: NodeWallet? = null
+        /**
+         * The hot wallet's Taproot (BIP-86) account, next to its own (BIP-84): a second watch-only
+         * wallet in the node, set up at the first unlock after 0.3.0. Its coins count in the balance,
+         * can be spent with the others and join Taproot pools. Never for WATCH.
+         */
+        @Volatile var walletTr: NodeWallet? = null
+        @Volatile var error: String? = null
+        @Volatile var importing = false
+        val isHot: Boolean get() = id == HOT
+        fun wallets(): List<NodeWallet> = listOfNotNull(wallet, walletTr)
+        /** The account whose coins are of [t] (null if this wallet has none of that type). */
+        fun walletFor(t: ScriptType): NodeWallet? = wallets().firstOrNull { it.type == t }
+        fun walletOf(u: NodeWallet.Utxo): NodeWallet = walletFor(u.type) ?: wallet!!
+    }
+    private val hot = Slot(HOT)
+    private val watch = Slot(WATCH)
+    /** The 🫙 JAM wallet, once imported. */
+    @Volatile private var jam: JamWallet? = null
+    @Volatile private var jamError: String? = null
+    @Volatile private var jamImporting = false
+    // Coinjoin, PAY THROUGH JOINBLAKET and Ark are the hot wallet's: these name its accounts.
+    private fun wallets(): List<NodeWallet> = hot.wallets()
+    private fun walletFor(t: ScriptType): NodeWallet? = hot.walletFor(t)
+    private fun walletOf(u: NodeWallet.Utxo): NodeWallet = hot.walletOf(u)
     private val drafts = ConcurrentHashMap<String, Spend.Draft>()
+    /** Which wallet each open review belongs to (a watch-only review is never signed here). */
+    private val draftSlot = ConcurrentHashMap<String, String>()
     private val server = HttpServer.create(InetSocketAddress(port), 0)
     private val rnd = SecureRandom()
     @Volatile private var market: JSONObject? = null
@@ -92,6 +113,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     private fun version(): String = javaClass.`package`?.implementationVersion ?: VERSION
 
     init {
+        migrate()
         coinjoin.secretProvider = { secret }
         coinjoin.load()
         // 16: ROBLO's page holds one in a long poll, and its calls come in bursts.
@@ -99,6 +121,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         server.createContext("/") { ex -> runCatching { route(ex) }.onFailure { e -> runCatching { reply(ex, 400, err(e.message ?: "error")) } } }
         Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay({ runCatching { checkChain() } }, 0, 60, java.util.concurrent.TimeUnit.SECONDS)
         ark.startTimers()
+        // 🫙 JAM's fidelity-bond alerts (as the app's background watcher): StartOS notifications and Telegram.
+        Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay({ runCatching { jamAlerts() } }, 120, 900, java.util.concurrent.TimeUnit.SECONDS)
         Executors.newSingleThreadScheduledExecutor().scheduleWithFixedDelay({ runCatching { this.roblo.sweep() } }, 30, 30, java.util.concurrent.TimeUnit.SECONDS)
         Runtime.getRuntime().addShutdownHook(Thread { runCatching { ark.shutdown() } })
     }
@@ -124,6 +148,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         if (now.ok && !was.ok) {
             // Opening is idempotent (a wallet already in the node is only loaded), so it runs again after a bad spell.
             runCatching { openWallet() }
+            runCatching { openWatch() }
+            runCatching { openJam() }
             if (!nodeWorkStarted) { nodeWorkStarted = true; coinjoin.startAll(); coinjoin.startPoolWatcher() }
         }
     }
@@ -138,27 +164,96 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         val tmp = File(dir, "config.json.tmp"); tmp.writeText(o.toString(2)); tmp.renameTo(cfgFile)
     }
 
-    private fun mode(): String = cfg().optString("mode", "")          // "", "hot", "watch"
+    /** The hot wallet's place in config.json is the top level, as before 0.13.0 ("hot" or ""). */
+    private fun mode(): String = cfg().optString("mode", "")
+    private fun hasHot(): Boolean = mode() == "hot"
     private fun type(): ScriptType = runCatching { ScriptType.valueOf(cfg().optString("type", "P2WPKH")) }.getOrDefault(ScriptType.P2WPKH)
+    /** 👁 WATCH: config.json's "watch" ({type, accountKey, keyOrigin}). */
+    private fun watchCfg(): JSONObject? = cfg().optJSONObject("watch")?.takeIf { it.optString("accountKey").isNotEmpty() }
+    private fun hasWatch(): Boolean = watchCfg() != null
+    private fun watchType(): ScriptType = runCatching { ScriptType.valueOf(watchCfg()!!.optString("type", "P2WPKH")) }.getOrDefault(ScriptType.P2WPKH)
+    /** 🫙 JAM: config.json's "jam" ({export, since}). */
+    private fun jamCfg(): JSONObject? = cfg().optJSONObject("jam")?.takeIf { it.optString("export").isNotEmpty() }
+    private fun hasJam(): Boolean = jamCfg() != null
+    private fun hasAny(): Boolean = hasHot() || hasWatch() || hasJam()
+    private fun slot(id: String): Slot = if (id == WATCH) watch else hot
+    private fun has(id: String): Boolean = when (id) { HOT -> hasHot(); WATCH -> hasWatch(); JAM -> hasJam(); else -> false }
+
+    /**
+     * The wallet on screen: the page names it on every call (X-KW-View), so two tabs on different
+     * wallets don't mix; else the one last chosen; else the first there is (hot, watch, JAM).
+     */
+    private fun viewOf(ex: HttpExchange?): String {
+        val asked = ex?.requestHeaders?.getFirst("X-KW-View")
+        if (asked != null && has(asked)) return asked
+        val saved = cfg().optString("view")
+        if (has(saved)) return saved
+        return listOf(HOT, WATCH, JAM).firstOrNull { has(it) } ?: HOT
+    }
+
+    /**
+     * Before 0.13.0 the server held ONE wallet, hot or watch-only, at config.json's top level. A
+     * watch-only one moves to "watch" (its node wallet, addresses and history stay as they are: the
+     * same files, the same node wallet); a hot one stays where it is. The old config is kept aside.
+     */
+    @Synchronized private fun migrate() {
+        val c = cfg()
+        if (c.optString("mode") != "watch") return
+        runCatching { cfgFile.copyTo(File(dir, "config.json.pre-0.13"), overwrite = false) }
+        saveCfg { o ->
+            val w = JSONObject().put("type", o.optString("type", "P2WPKH")).put("accountKey", o.optString("accountKey"))
+            if (o.has("keyOrigin")) w.put("keyOrigin", o.optString("keyOrigin"))
+            o.put("watch", w).put("view", WATCH)
+            o.remove("mode"); o.remove("type"); o.remove("accountKey"); o.remove("accountKeyTr"); o.remove("keyOrigin"); o.remove("createdHeight")
+        }
+        System.err.println("Moved the watch-only wallet to the WATCH slot (0.13.0: hot, watch-only and JAM side by side)")
+    }
 
     /**
      * [restored]: an existing wallet (restored words or a watched key), whose past matters;
      * [rescanFrom] its creation time when the user knows it, else found from its oldest coin.
      */
     private fun openWallet(rescanFrom: Long? = null, restored: Boolean = false) {
+        if (!hasHot()) { hot.wallet = null; hot.walletTr = null; return }
         val key = cfg().optString("accountKey").takeIf { it.isNotEmpty() } ?: return
-        val w = NodeWallet(dir, rpc, key, type())
-        walletError = null
-        importing = restored
+        openSlot(hot, NodeWallet(dir, rpc, key, type()), rescanFrom, restored)
+        openTaproot()
+    }
+
+    /** 👁 WATCH: its account key's node wallet (the same files and node wallet as a watch-only server before 0.13.0). */
+    private fun openWatch(rescanFrom: Long? = null, restored: Boolean = false) {
+        val c = watchCfg() ?: run { watch.wallet = null; return }
+        openSlot(watch, NodeWallet(dir, rpc, c.getString("accountKey"), watchType()), rescanFrom, restored)
+    }
+
+    private fun openSlot(sl: Slot, w: NodeWallet, rescanFrom: Long?, restored: Boolean) {
+        sl.error = null
+        sl.importing = restored
         Thread {
-            runCatching { requireChain(); w.ensure(rescanFrom ?: if (restored) w.autoSince() else null) }.also { importing = false }.onFailure {
-                walletError = "The node could not open this wallet's history: ${it.message}. The node needs its wallet " +
+            runCatching { requireChain(); w.ensure(rescanFrom ?: if (restored) w.autoSince() else null) }.also { sl.importing = false }.onFailure {
+                sl.error = "The node could not open this wallet's history: ${it.message}. The node needs its wallet " +
                     "feature enabled (not disablewallet)."
             }
         }.start()
-        wallet = w
-        openTaproot()
+        sl.wallet = w
         warm(w)
+    }
+
+    /** 🫙 JAM: Jam's export in the node (made and looked back the first time, only loaded after). */
+    private fun openJam(rescanFrom: Long? = null) {
+        val c = jamCfg() ?: run { jam = null; return }
+        val e = runCatching { com.kilombino.pyblockwatch.data.JoinMarket.parse(c.getString("export"), NodeWallet.testnet) }
+            .getOrElse { jamError = it.message; return }
+        val j = JamWallet(File(dir, "jam").apply { mkdirs() }, rpc, e)
+        jamError = null
+        val since = rescanFrom ?: if (c.has("since") && !c.isNull("since")) c.getLong("since") else null
+        jamImporting = true
+        Thread {
+            runCatching { requireChain(); j.ensure(since) }.also { jamImporting = false }.onFailure {
+                jamError = "The node could not open the JoinMarket wallet's history: ${it.message}. The node needs its wallet feature enabled (not disablewallet)."
+            }
+        }.start()
+        jam = j
     }
 
     /** Derives the addresses a speed-up or a cancellation looks its coins up in, ahead of time (seconds of work). */
@@ -168,18 +263,18 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
 
     /** The hot wallet's Taproot account, once its key is known (derived from the words at an unlock). */
     private fun openTaproot(rescanFrom: Long? = null) {
-        if (mode() != "hot" || type() != ScriptType.P2WPKH) { walletTr = null; return }
+        if (!hasHot() || type() != ScriptType.P2WPKH) { hot.walletTr = null; return }
         val key = cfg().optString("accountKeyTr").takeIf { it.isNotEmpty() } ?: return
         val w = NodeWallet(dir, rpc, key, ScriptType.P2TR)
         Thread { runCatching { requireChain(); w.ensure(rescanFrom ?: runCatching { w.autoSince() }.getOrNull()) }
             .onFailure { System.err.println("Taproot account: ${it.message}") } }.start()
-        walletTr = w
+        hot.walletTr = w
         warm(w)
     }
 
     /** First unlock with the words after 0.3.0 (or a new wallet): work out and open the Taproot account. */
     private fun ensureTaproot(s: Vault.Secret) {
-        if (mode() != "hot" || type() != ScriptType.P2WPKH || cfg().optString("accountKeyTr").isNotEmpty()) return
+        if (!hasHot() || type() != ScriptType.P2WPKH || cfg().optString("accountKeyTr").isNotEmpty()) return
         saveCfg { it.put("accountKeyTr", Spend.accountKey(s, ScriptType.P2TR)) }
         openTaproot()
     }
@@ -256,7 +351,11 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         if (p == "/roblo") { ex.responseHeaders.add("Location", "/roblo/"); ex.sendResponseHeaders(301, -1); ex.close(); return }
         if (p.startsWith("/roblo/")) return robloStatic(ex, p.removePrefix("/roblo/"))
         if (!p.startsWith("/api/")) return static(ex, if (p == "/") "index.html" else p.removePrefix("/"))
-        if (p == "/api/state") return reply(ex, 200, JSONObject().put("mode", mode()).put("unlocked", authed(ex))
+        if (p == "/api/state") return reply(ex, 200, JSONObject()
+            // "mode": the first wallet there is (pages before 0.13.0 read only this); "wallets": which of the three exist.
+            .put("mode", when { hasHot() -> HOT; hasWatch() -> WATCH; hasJam() -> JAM; else -> "" }).put("unlocked", authed(ex))
+            .put("wallets", JSONObject().put(HOT, hasHot()).put(WATCH, hasWatch()).put(JAM, hasJam()))
+            .put("view", if (hasAny()) viewOf(ex) else JSONObject.NULL)
             .put("version", version()).put("chain", chain.json()))
         // A node on another chain (or not known yet to be on this one): nothing but locking goes through.
         if (!chain.ok && p != "/api/lock") return reply(ex, 503, err(chain.title() + ". " + chain.message()).put("chain", chain.json()))
@@ -267,34 +366,102 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             "/api/setup/fingerprint" -> return setupFingerprint(ex, b)
             "/api/setup/restore" -> return setupRestore(ex, b)
             "/api/setup/watch" -> return setupWatch(ex, b)
+            "/api/setup/jam" -> return setupJam(ex, b)
             "/api/unlock" -> return unlock(ex, b)
         }
         if (!authed(ex)) return reply(ex, 401, err("locked"))
-        val w = wallet ?: return reply(ex, 409, err("No wallet yet."))
+        val view = viewOf(ex)
+        // The BTC wallet the call is about: the one on screen (hot or watch-only).
+        val sl = slot(if (view == JAM) HOT else view)
         when (p) {
-            "/api/lock" -> { secret = null; token = null; roblo.locked(); reply(ex, 200, ok()) }
-            "/api/wallet" -> reply(ex, 200, walletJson(w))
+            "/api/lock" -> { secret = null; token = null; roblo.locked(); return reply(ex, 200, ok()) }
+            // The switch at the top (WalletModeSwitch): the wallet on screen, remembered for the next visit.
+            "/api/wallets/select" -> {
+                val v = b.getString("view")
+                require(has(v)) { "There is no such wallet here yet." }
+                saveCfg { it.put("view", v) }
+                return reply(ex, 200, JSONObject().put("view", v))
+            }
+            "/api/jam" -> return reply(ex, 200, jamJson())
+            "/api/jam/import" -> return jamImport(ex, b)
+            "/api/fee" -> return reply(ex, 200, JSONObject().put("suggested", rpc.feeEstimate() ?: JSONObject.NULL))
+            "/api/contacts" -> {
+                if (ex.requestMethod == "POST") saveCfg { c ->
+                    val list = c.optJSONArray("contacts") ?: JSONArray()
+                    val keep = JSONArray((0 until list.length()).map { list.getJSONObject(it) }.filter { it.getString("address") != b.getString("address") })
+                    if (!b.optBoolean("delete")) keep.put(JSONObject().put("name", b.getString("name").take(40)).put("address", b.getString("address").trim()))
+                    c.put("contacts", keep)
+                }
+                return reply(ex, 200, cfg().optJSONArray("contacts") ?: JSONArray())
+            }
+            "/api/settings" -> {
+                if (ex.requestMethod == "POST") saveCfg { c ->
+                    for (k in listOf("streetDefault", "prices")) if (b.has(k)) c.put(k, b.getBoolean(k))
+                    if (b.has("explorer")) c.put("explorer", b.getString("explorer").trimEnd('/'))
+                }
+                return reply(ex, 200, settingsJson(sl))
+            }
+            "/api/destinations" -> return reply(ex, 200, destinationsJson())
+            "/api/destinations/add" -> {
+                recheck(b)
+                val since = if (b.isNull("since") || !b.has("since")) null else b.getLong("since")
+                destinations.add(b.getString("text"), b.optString("label"), chosenType(b), since)
+                return reply(ex, 200, destinationsJson())
+            }
+            "/api/destinations/remove" -> {
+                val id = b.getString("id")
+                require(coinjoin.live().none { coinjoin.destOf(it.poolId) == id }) { "A round still going sends its mixed outputs there: wait for it first." }
+                destinations.remove(id); return reply(ex, 200, destinationsJson())
+            }
+            "/api/secret/words" -> {
+                require(hasHot()) { "A watch-only wallet has no words." }
+                val s = recheck(b)
+                return reply(ex, 200, JSONObject().put("words", s.words.joinToString(" ")).put("passphrase", s.passphrase.isNotEmpty()))
+            }
+            // One password for the three wallets: the vault keeps the hot wallet's words (or none) and ROBLO's key.
+            "/api/password" -> {
+                val s = recheck(b)
+                vault.store(s.words, s.passphrase, b.getString("newPassword"), s.robloKey)
+                return reply(ex, 200, ok())
+            }
+            "/api/forget" -> return forget(ex, b, b.optString("wallet").ifEmpty { view })
+        }
+        when {
+            p.startsWith("/api/coinjoin") -> {
+                val hw = hot.wallet
+                if (hw == null) return reply(ex, 200, JSONObject().put("enabled", coinjoin.enabled).put("blocker", coinjoinBlocker() ?: JSONObject.NULL)
+                    .put("mine", JSONArray()).put("settings", cjSettingsJson()).put("destinations", destinationsJson()))
+                return coinjoinRoute(ex, p, b, hw)
+            }
+            p.startsWith("/api/joinblaket") -> return joinblaketRoute(ex, p, b)
+            p.startsWith("/api/ark") -> return arkRoute(ex, p, b)
+            p.startsWith("/api/roblo/") -> return robloRoute(ex, p, b, view)
+        }
+        // The rest is about the BTC wallet on screen.
+        require(view != JAM) { "The JoinMarket wallet is read-only: switch to the hot or the watch-only wallet." }
+        val w = sl.wallet ?: return reply(ex, 409, err("No wallet yet."))
+        when (p) {
+            "/api/wallet" -> reply(ex, 200, walletJson(sl, w))
             "/api/receive/next" -> {
-                val rw = if (b.optString("type") == "p2tr") walletTr ?: error("Unlock the wallet once to set up its Taproot addresses.") else w
+                val rw = if (b.optString("type") == "p2tr") sl.walletTr ?: error("Unlock the wallet once to set up its Taproot addresses.") else w
                 val (i, a) = rw.next(); reply(ex, 200, JSONObject().put("index", i).put("address", a).put("type", if (rw.type == ScriptType.P2TR) "p2tr" else "p2wpkh"))
             }
-            "/api/fee" -> reply(ex, 200, JSONObject().put("suggested", rpc.feeEstimate() ?: JSONObject.NULL))
             "/api/send/prepare" -> {
                 val chosen = b.optJSONArray("coins")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } ?: emptySet()
                 val amount = b.optLong("amount", 0).takeIf { it > 0 && !b.optBoolean("max") }
                 // More recipients, as the app's SEND: one transaction pays them all.
                 val extra = b.optJSONArray("extra")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) }
                     .map { resolve(it.getString("to")) to it.optLong("amount", 0) } } ?: emptyList()
-                review(ex, w, planSend(w, chosen, resolve(b.getString("to")), amount, b.getDouble("rate"), extra))
+                review(ex, sl, planSend(sl, chosen, resolve(b.getString("to")), amount, b.getDouble("rate"), extra))
             }
-            "/api/bump" -> review(ex, w, Spend.bump(w, b.getString("txid"), b.getDouble("rate"), ours(), oursTypes()).also { requireUnlocked(it) })
-            "/api/cpfp" -> review(ex, w, Spend.cpfp(w, b.getString("txid"), b.getDouble("rate"), allSpendable()))
+            "/api/bump" -> review(ex, sl, Spend.bump(w, b.getString("txid"), b.getDouble("rate"), ours(sl), oursTypes(sl)).also { requireUnlocked(it) })
+            "/api/cpfp" -> review(ex, sl, Spend.cpfp(w, b.getString("txid"), b.getDouble("rate"), allSpendable(sl)))
             // Cancel an unconfirmed send (RBF back to a fresh change address of this wallet).
-            "/api/cancel" -> review(ex, w, Spend.cancel(w, b.getString("txid"), b.optDouble("rate", 1.0), ours(), oursTypes()) { t -> walletFor(t) ?: w }
+            "/api/cancel" -> review(ex, sl, Spend.cancel(w, b.getString("txid"), b.optDouble("rate", 1.0), ours(sl), oursTypes(sl)) { t -> sl.walletFor(t) ?: w }
                 .also { requireUnlocked(it) })
             "/api/send/confirm" -> {
                 val d = drafts[b.getString("draft")] ?: error("This review is no longer open: prepare it again.")
-                require(mode() == "hot") { "A watch-only wallet signs elsewhere: export the PSBT." }
+                require(sl.isHot && draftSlot[d.id] == HOT) { "A watch-only wallet signs elsewhere: export the PSBT." }
                 require(Spend.concern(d) == null || b.optBoolean("acceptFee")) { Spend.concern(d)!! }
                 mixWarnings[d.id]?.let { m -> require(b.optBoolean("acceptMix")) { m } }
                 requireUnlocked(d)
@@ -303,101 +470,54 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 val txid = w.broadcast(signed.rawHex).also { w.noteSent(it) }
                 // The perfect coin of a pool: its key goes with it, so the pool goes on by itself.
                 runCatching { coinjoin.exactSigned(d.toAddress, d.amount, sec) }
-                afterSent(w, d)
+                afterSent(sl, w, d)
                 drafts.remove(d.id); mixWarnings.remove(d.id)
                 reply(ex, 200, JSONObject().put("txid", txid))
             }
             "/api/psbt/export" -> {
                 val d = drafts[b.getString("draft")] ?: error("This review is no longer open: prepare it again.")
+                require(draftSlot[d.id] == sl.id) { "This review was made in the other wallet: prepare it again here." }
                 require(Spend.concern(d) == null || b.optBoolean("acceptFee")) { Spend.concern(d)!! }
                 mixWarnings[d.id]?.let { m -> require(b.optBoolean("acceptMix")) { m } }
                 requireUnlocked(d)
-                saveCfg { it.put("keyOrigin", b.optString("origin")) }
+                saveKeyOrigin(sl, b.optString("origin"))
                 val psbt = Spend.psbt(w, d, b.optString("origin"))
                 reply(ex, 200, JSONObject().put("psbt", Psbt.base64(psbt)))
             }
             "/api/psbt/import" -> {
                 val d = drafts[b.getString("draft")] ?: error("This review is no longer open: prepare it again.")
+                require(draftSlot[d.id] == sl.id) { "This review was made in the other wallet: prepare it again here." }
                 val returned = runCatching { Psbt.decodeText(b.getString("psbt")) }.getOrElse { error("That is not a PSBT (base64 or hex).") }
                 requireUnlocked(d)
-                val signed = Spend.finishPsbt(w, d, returned, cfg().optString("keyOrigin"))
+                val signed = Spend.finishPsbt(w, d, returned, keyOrigin(sl))
                 val txid = w.broadcast(signed.rawHex).also { w.noteSent(it) }
-                afterSent(w, d)
+                afterSent(sl, w, d)
                 drafts.remove(d.id); mixWarnings.remove(d.id)
                 reply(ex, 200, JSONObject().put("txid", txid))
             }
-            "/api/contacts" -> {
-                if (ex.requestMethod == "POST") saveCfg { c ->
-                    val list = c.optJSONArray("contacts") ?: JSONArray()
-                    val keep = JSONArray((0 until list.length()).map { list.getJSONObject(it) }.filter { it.getString("address") != b.getString("address") })
-                    if (!b.optBoolean("delete")) keep.put(JSONObject().put("name", b.getString("name").take(40)).put("address", b.getString("address").trim()))
-                    c.put("contacts", keep)
-                }
-                reply(ex, 200, cfg().optJSONArray("contacts") ?: JSONArray())
-            }
-            "/api/settings" -> {
-                if (ex.requestMethod == "POST") saveCfg { c ->
-                    for (k in listOf("streetDefault", "prices")) if (b.has(k)) c.put(k, b.getBoolean(k))
-                    if (b.has("explorer")) c.put("explorer", b.getString("explorer").trimEnd('/'))
-                }
-                reply(ex, 200, settingsJson())
-            }
-            "/api/destinations" -> reply(ex, 200, destinationsJson())
-            "/api/destinations/add" -> {
-                recheck(b)
-                val since = if (b.isNull("since") || !b.has("since")) null else b.getLong("since")
-                destinations.add(b.getString("text"), b.optString("label"), chosenType(b), since)
-                reply(ex, 200, destinationsJson())
-            }
-            "/api/destinations/remove" -> {
-                val id = b.getString("id")
-                require(coinjoin.live().none { coinjoin.destOf(it.poolId) == id }) { "A round still going sends its mixed outputs there: wait for it first." }
-                destinations.remove(id); reply(ex, 200, destinationsJson())
-            }
-            "/api/secret/words" -> {
-                require(mode() == "hot") { "A watch-only wallet has no words." }
-                val s = recheck(b)
-                reply(ex, 200, JSONObject().put("words", s.words.joinToString(" ")).put("passphrase", s.passphrase.isNotEmpty()))
-            }
-            "/api/password" -> {
-                val s = recheck(b)
-                if (mode() == "hot") vault.store(s.words, s.passphrase, b.getString("newPassword"), s.robloKey)
-                else vault.store(listOf("watch-only"), "", b.getString("newPassword"), s.robloKey)
-                reply(ex, 200, ok())
-            }
-            "/api/rescan" -> { Thread { wallets().forEach { x -> runCatching { x.rescan(b.optInt("from", 0)) } } }.start(); reply(ex, 200, ok()) }
-            "/api/forget" -> {
-                recheck(b)
-                require(coinjoin.live().isEmpty()) { "A coin of this wallet is in a coinjoin round: leave the pool first." }
-                require(!joinblaket.running) { JoinBlaket.BUSY }
-                require(RobloWallet.request.value == null) { "Roblosats is waiting for this wallet (a payment or an address): answer it first." }
-                coinjoin.clear()
-                // Roblosats' robots go too: their store's key was in this wallet's vault.
-                roblo.forget()
-                // The Ark wallet goes too, but its folder is only set aside: it may still hold coins.
-                ark.forget()
-                saveCfg { it.remove("accountKey"); it.remove("accountKeyTr"); it.remove("mode"); it.remove("type"); it.remove("createdHeight") }
-                File(dir, "vault.json").delete()
-                wallet = null; walletTr = null; secret = null; token = null
-                reply(ex, 200, ok())
-            }
-            else -> when {
-                p.startsWith("/api/coinjoin") -> coinjoinRoute(ex, p, b, w)
-                p.startsWith("/api/joinblaket") -> joinblaketRoute(ex, p, b)
-                p.startsWith("/api/ark") -> arkRoute(ex, p, b)
-                p.startsWith("/api/roblo/") -> robloRoute(ex, p, b, w)
-                else -> reply(ex, 404, err("not found"))
-            }
+            "/api/rescan" -> { Thread { sl.wallets().forEach { x -> runCatching { x.rescan(b.optInt("from", 0)) }; x.rescanOlder() } }.start(); reply(ex, 200, ok()) }
+            else -> reply(ex, 404, err("not found"))
         }
     }
 
     // ------------------------------------------------------------------ 🤖 ROBLO (Roblosats, the app's ROBLO tab)
 
-    /** The wallet functions this wallet offers the client: paying on-chain needs the hot wallet's keys; an address, any wallet. */
-    private fun robloFeatures(): List<String> = when (mode()) {
-        "hot" -> listOf("walletPay", "walletAddress")
-        "watch" -> listOf("walletAddress")
-        else -> emptyList()
+    /**
+     * The wallet functions offered to the client, as the app: paying on-chain is always from the hot
+     * wallet (its keys), whichever wallet is on screen; an address comes from the wallet on screen
+     * ([robloAddressSlot]).
+     */
+    private fun robloFeatures(view: String): List<String> = buildList {
+        if (hasHot()) add("walletPay")
+        if (robloAddressSlot(view) != null) add("walletAddress")
+    }
+
+    /** Where ROBLO's addresses come from: the BTC wallet on screen; under 🫙 JAM (read-only), the hot wallet, else the watch-only one. */
+    private fun robloAddressSlot(view: String): Slot? = when {
+        view == WATCH && hasWatch() -> watch
+        view == HOT && hasHot() -> hot
+        view == JAM -> if (hasHot()) hot else if (hasWatch()) watch else null
+        else -> null
     }
 
     private fun robloExplorer(): String = cfg().optString("explorer", "https://mempool.kilombino.com")
@@ -413,7 +533,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         h.add("Referrer-Policy", "no-referrer")
         if (rel.isEmpty() || rel == "index.html") {
             val unlocked = authed(ex) && roblo.isOpen
-            val body = roblo.index(roblo.info(if (unlocked) robloFeatures() else emptyList()), if (unlocked) robloExplorer() else "")
+            val body = roblo.index(roblo.info(if (unlocked) robloFeatures(viewOf(ex)) else emptyList()), if (unlocked) robloExplorer() else "")
             h.add("Content-Type", "text/html; charset=utf-8")
             h.add("Cache-Control", "no-store")
             h.add("Content-Security-Policy", Roblo.CSP)
@@ -442,7 +562,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         robloDrafts.entries.removeIf { it.value == r.uuid }
     }
 
-    private fun robloRoute(ex: HttpExchange, p: String, b: JSONObject, w: NodeWallet) {
+    private fun robloRoute(ex: HttpExchange, p: String, b: JSONObject, view: String) {
         // Only the wallet's own page: a request from another site (or from the sandboxed client) is refused.
         val site = ex.requestHeaders.getFirst("Sec-Fetch-Site")
         if (site != null && site != "same-origin" && site != "none") return reply(ex, 403, err("not from this page"))
@@ -452,11 +572,12 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             when (p) {
                 "/api/roblo/state" -> reply(ex, 200, JSONObject().put("tor", roblo.torSocks != null || roblo.lab).put("torUp", roblo.torUp())
                     .put("client", roblo.clientTag).put("lab", roblo.lab).put("open", roblo.isOpen)
-                    .put("features", JSONArray(robloFeatures())).put("request", robloRequestJson()))
+                    .put("features", JSONArray(robloFeatures(view))).put("request", robloRequestJson())
+                    .put("payFrom", if (hasHot()) HOT else JSONObject.NULL).put("addressFrom", robloAddressSlot(view)?.id ?: JSONObject.NULL))
                 "/api/roblo/open" -> {
                     check(roblo.isOpen) { "Lock and unlock the wallet once to open Roblosats' storage." }
-                    val id = roblo.open(robloFeatures()) { robloExplorer() }
-                    reply(ex, 200, JSONObject().put("page", id).put("info", roblo.info(robloFeatures())).put("explorer", robloExplorer()))
+                    val id = roblo.open(robloFeatures(view)) { robloExplorer() }
+                    reply(ex, 200, JSONObject().put("page", id).put("info", roblo.info(robloFeatures(view))).put("explorer", robloExplorer()))
                 }
                 "/api/roblo/call" -> reply(ex, 200, JSONObject().put("ok", roblo.call(b.getString("page"), b)))
                 "/api/roblo/poll" -> reply(ex, 200, JSONObject().put("events", roblo.poll(qp("page"), 25_000)))
@@ -469,11 +590,12 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 "/api/roblo/pay/prepare" -> {
                     val r = RobloWallet.request.value as? RobloWallet.Request.Pay ?: error("Roblosats is not asking for a payment now.")
                     require(r.uuid == b.optString("uuid")) { "This payment request is no longer open." }
-                    require(mode() == "hot") { "A watch-only wallet can't pay: pay from another wallet." }
+                    // Always from the hot wallet, as the app (whichever wallet is on screen).
+                    require(hasHot() && hot.wallet != null) { "Paying needs the hot wallet: pay from another wallet." }
                     val chosen = strs(b.optJSONArray("coins")).toSet()
-                    val d = planSend(w, chosen, RobloWallet.labMainnet(r.address), r.sats, b.getDouble("rate"))
+                    val d = planSend(hot, chosen, RobloWallet.labMainnet(r.address), r.sats, b.getDouble("rate"))
                     robloDrafts[d.id] = r.uuid
-                    review(ex, w, d)
+                    review(ex, hot, d)
                 }
                 "/api/roblo/pay/confirm" -> {
                     val r = RobloWallet.request.value as? RobloWallet.Request.Pay ?: error("Roblosats is not asking for a payment now.")
@@ -482,14 +604,15 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                     require(RobloWallet.draftMatches(r, d.toAddress, d.amount, (d.recipients.size - 1).coerceAtLeast(0))) {
                         "The prepared payment does not match the order: nothing will be signed."
                     }
-                    require(mode() == "hot") { "A watch-only wallet can't pay: pay from another wallet." }
+                    require(hasHot() && draftSlot[d.id] == HOT) { "Paying needs the hot wallet: pay from another wallet." }
+                    val w = hot.wallet ?: error("The hot wallet is not open yet.")
                     require(Spend.concern(d) == null || b.optBoolean("acceptFee")) { Spend.concern(d)!! }
                     mixWarnings[d.id]?.let { m -> require(b.optBoolean("acceptMix")) { m } }
                     requireUnlocked(d)
                     val sec = recheck(b)
                     val signed = Spend.sign(sec, d)
                     val txid = w.broadcast(signed.rawHex).also { w.noteSent(it) }
-                    afterSent(w, d)
+                    afterSent(hot, w, d)
                     drafts.remove(d.id); mixWarnings.remove(d.id)
                     robloFinish(r, true, txid)
                     reply(ex, 200, JSONObject().put("txid", txid))
@@ -498,8 +621,10 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 "/api/roblo/address" -> {
                     val r = RobloWallet.request.value as? RobloWallet.Request.Address ?: error("Roblosats is not asking for an address now.")
                     require(r.uuid == b.optString("uuid")) { "This address request is no longer open." }
+                    val sl = robloAddressSlot(view) ?: error("This wallet can't give an address.")
+                    val w = sl.wallet ?: error("The wallet is not open yet.")
                     val (i, a) = robloAddresses[r.uuid] ?: w.next().also { robloAddresses[r.uuid] = it }
-                    reply(ex, 200, JSONObject().put("address", a).put("path", "m/${purposeOf(w.type)}'/0'/0'/0/$i"))
+                    reply(ex, 200, JSONObject().put("address", a).put("path", "m/${purposeOf(w.type)}'/0'/0'/0/$i").put("wallet", sl.id))
                 }
                 "/api/roblo/address/confirm" -> {
                     val r = RobloWallet.request.value as? RobloWallet.Request.Address ?: error("Roblosats is not asking for an address now.")
@@ -519,7 +644,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
 
     /** Why this wallet can't pay through JoinBlaket at all (the app's rule: a spending wallet with bc1q addresses), or null. */
     private fun joinblaketBlocker(): String? = when {
-        mode() != "hot" || walletFor(ScriptType.P2WPKH) == null -> JoinBlaket.NOT_SUPPORTED
+        !hasHot() || walletFor(ScriptType.P2WPKH) == null -> JoinBlaket.NOT_SUPPORTED
         else -> null
     }
 
@@ -583,7 +708,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
 
     private fun strs(a: JSONArray?): List<String> = if (a == null) emptyList() else (0 until a.length()).map { a.getString(it) }
 
-    private fun arkBlocker(): String? = if (mode() != "hot")
+    private fun arkBlocker(): String? = if (!hasHot())
         "Ark needs a wallet that can sign here: it runs with this wallet's words, and a watch-only wallet has none." else null
 
     private fun arkJson(): JSONObject {
@@ -742,7 +867,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     }
 
     /** Every account's spendable coins (a hot wallet's bc1q and bc1p), biggest first. */
-    private fun allSpendable(): List<NodeWallet.Utxo> = wallets().flatMap { spendable(it) }.sortedByDescending { it.value }
+    private fun allSpendable(sl: Slot): List<NodeWallet.Utxo> = sl.wallets().flatMap { spendable(it) }.sortedByDescending { it.value }
 
     /** Coins a send or a pool must not touch: promised to a coinjoin round or to the JoinBlaket payment going. */
     private fun lockedAll(): Set<String> = coinjoin.lockedOutpoints() + joinblaket.lockedOutpoints()
@@ -753,9 +878,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     }
 
     /** Mixed: an output of one of this server's rounds, or (0.11.2) a coin whose transaction is a Kilojoin round. */
-    @Suppress("UNUSED_PARAMETER")
-    private fun isMixed(w: NodeWallet, u: NodeWallet.Utxo, mixed: Set<String>): Boolean {
-        val owner = walletOf(u)
+    private fun isMixed(sl: Slot, u: NodeWallet.Utxo, mixed: Set<String>): Boolean {
+        val owner = sl.walletOf(u)
         return owner.script(u.branch, u.index).toHex() in mixed || coinjoin.mixedOnChain(u.txid, u.vout, owner.name)
     }
 
@@ -763,27 +887,28 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
      * A send, with coins in a live round left out. Without coin control, unmixed coins are
      * tried first, so a mixed coin is never pulled in with others unless nothing else covers it.
      */
-    private fun planSend(w: NodeWallet, chosen: Set<String>, to: String, amount: Long?, rate: Double,
+    private fun planSend(sl: Slot, chosen: Set<String>, to: String, amount: Long?, rate: Double,
                          extra: List<Pair<String, Long>> = emptyList()): Spend.Draft {
+        val w = sl.wallet ?: error("This wallet is not open yet.")
         val locked = lockedAll()
         require(chosen.none { it in locked }) { "A chosen coin is in a coinjoin round right now." }
-        val coins = allSpendable()
+        val coins = allSpendable(sl)
         // The payment that makes a perfect coin: its change goes to the pool's account, like the coin.
         val changeTo = runCatching { coinjoin.exactType(Spend.addressOf(com.kilombino.pyblockwatch.crypto.Address.decodeToScriptPubKey(to))) }
-            .getOrNull()?.let { walletFor(it) } ?: w
+            .getOrNull()?.let { sl.walletFor(it) } ?: w
         if (chosen.isEmpty() && amount != null) {
             val mixed = coinjoin.mixedScripts()
-            val plain = coins.filter { !isMixed(w, it, mixed) }
+            val plain = coins.filter { !isMixed(sl, it, mixed) }
             if (plain.size in 1 until coins.size) runCatching { return Spend.plan(w, plain, chosen, to, amount, rate, changeTo, extra) }
         }
         return Spend.plan(w, coins, chosen, to, amount, rate, changeTo, extra)
     }
 
     /** A warning when the send would undo a mix: a mixed coin spent with others ties them together again. */
-    private fun mixWarning(w: NodeWallet, d: Spend.Draft): String? {
+    private fun mixWarning(sl: Slot, d: Spend.Draft): String? {
         val mixed = coinjoin.mixedScripts()
         if (d.cpfpParent != null || d.replaces != null) return null
-        val nMixed = d.inputs.count { isMixed(w, it, mixed) }
+        val nMixed = d.inputs.count { isMixed(sl, it, mixed) }
         return when {
             nMixed > 0 && d.inputs.size > nMixed -> "You are spending mixed and unmixed coins together: anyone can link them again, which undoes the coinjoin."
             nMixed > 1 -> "You are spending several mixed coins together: they become linked to each other."
@@ -794,7 +919,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
 
     /** Only a hot wallet of native SegWit coins can join (the app's rule): every input and output must look alike. */
     private fun coinjoinBlocker(): String? = when {
-        mode() != "hot" -> "Coinjoin needs a wallet that can sign here: a watch-only wallet can't prove it owns a coin or sign the round."
+        !hasHot() -> "Coinjoin needs a wallet that can sign here: a watch-only wallet can't prove it owns a coin or sign the round."
         walletFor(ScriptType.P2WPKH) == null && walletFor(ScriptType.P2TR) == null ->
             "Coinjoin needs native SegWit (bc1q) or Taproot (bc1p) addresses: every coin and output in a round must look the same, or yours would stand out."
         else -> null
@@ -1024,7 +1149,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             val us = wallets().flatMap { x -> runCatching { x.utxos() }.getOrDefault(emptyList()) }.sortedByDescending { it.value }
             o.put("coins", JSONArray(us.map { u ->
                 JSONObject().put("outpoint", u.outpoint).put("value", u.value).put("confirmations", u.confirmations)
-                    .put("mixed", isMixed(w, u, mixed)).put("change", u.branch == 1).put("inRound", u.outpoint in locked)
+                    .put("mixed", isMixed(hot, u, mixed)).put("change", u.branch == 1).put("inRound", u.outpoint in locked)
                     .put("address", walletOf(u).address(u.branch, u.index))
                     .put("type", if (u.type == ScriptType.P2TR) "p2tr" else "p2wpkh")
             }))
@@ -1071,31 +1196,33 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         return to.trim()
     }
 
-    private fun ours(): Map<String, Pair<Int, Int>> {
+    private fun ours(sl: Slot): Map<String, Pair<Int, Int>> {
         val m = HashMap<String, Pair<Int, Int>>()
-        for (w in wallets()) for (b in 0..1) for (i in 0 until OURS) m[w.script(b, i).toHex()] = b to i
+        for (w in sl.wallets()) for (b in 0..1) for (i in 0 until OURS) m[w.script(b, i).toHex()] = b to i
         return m
     }
 
     /** The type of each of our scripts, for a replacement that spends coins of both accounts. */
-    private fun oursTypes(): Map<String, ScriptType> {
+    private fun oursTypes(sl: Slot): Map<String, ScriptType> {
         val m = HashMap<String, ScriptType>()
-        for (w in wallets()) for (b in 0..1) for (i in 0 until OURS) m[w.script(b, i).toHex()] = w.type
+        for (w in sl.wallets()) for (b in 0..1) for (i in 0 until OURS) m[w.script(b, i).toHex()] = w.type
         return m
     }
 
     /** After a send went out: its change address is used, and a cancelled payment's perfect coins will never come. */
-    private fun afterSent(w: NodeWallet, d: Spend.Draft) {
-        d.changeIndex?.let { (walletFor(d.changeType) ?: w).freshChange() }
+    private fun afterSent(sl: Slot, w: NodeWallet, d: Spend.Draft) {
+        d.changeIndex?.let { (sl.walletFor(d.changeType) ?: w).freshChange() }
         if (d.cancels) runCatching { coinjoin.dropExact(d.cancelled) }
     }
 
-    private fun review(ex: HttpExchange, w: NodeWallet, d: Spend.Draft) {
+    private fun review(ex: HttpExchange, sl: Slot, d: Spend.Draft) {
+        val w = sl.wallet!!
         drafts[d.id] = d
-        val mix = mixWarning(w, d)?.also { mixWarnings[d.id] = it }
+        draftSlot[d.id] = sl.id
+        val mix = mixWarning(sl, d)?.also { mixWarnings[d.id] = it }
         reply(ex, 200, JSONObject().put("draft", d.id).put("to", d.toAddress).put("amount", d.amount).put("fee", d.fee)
             .put("change", d.change).put("inputs", d.inputs.size).put("vbytes", d.vbytes)
-            .put("changeAddress", d.changeIndex?.let { Spend.addressOf((walletFor(d.changeType) ?: w).script(1, it)) } ?: JSONObject.NULL)
+            .put("changeAddress", d.changeIndex?.let { Spend.addressOf((sl.walletFor(d.changeType) ?: w).script(1, it)) } ?: JSONObject.NULL)
             .put("cancels", d.cancels)
             .put("recipients", JSONArray(d.recipients.map { (a, v) -> JSONObject().put("to", a).put("amount", v) }))
             .put("rate", d.fee / d.vbytes).put("concern", Spend.concern(d) ?: JSONObject.NULL)
@@ -1106,15 +1233,34 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
 
     // ------------------------------------------------------------------ setup
 
-    private fun requireNoWallet() { require(mode().isEmpty()) { "This server already has a wallet." } }
+    /** Words can be made and checked only while there is no hot wallet yet. */
+    private fun requireNoWallet() { require(!hasHot()) { "This server already has a hot wallet." } }
+
+    /**
+     * Adding wallet [id] (hot, watch-only or JAM). The first wallet on the server sets the password;
+     * another one joins the same vault, so it needs the open session and that same password (as the
+     * app asks the fingerprint to set up a second wallet). The vault's secret, or null for the first.
+     */
+    private fun beginAdd(ex: HttpExchange, b: JSONObject, id: String): Vault.Secret? {
+        require(!has(id)) {
+            when (id) {
+                HOT -> "This server already has a hot wallet."
+                WATCH -> "This server already watches a wallet: forget it first to watch another one."
+                else -> "A JoinMarket wallet is already here: import again from its settings to replace it."
+            }
+        }
+        if (!hasAny() || !vault.exists()) return null
+        if (!authed(ex)) throw IllegalStateException("Unlock the wallet first.")
+        return recheck(b)
+    }
 
     private fun setupNew(ex: HttpExchange, b: JSONObject) {
-        requireNoWallet()
+        val existing = beginAdd(ex, b, HOT)
         // The words made from dice rolls (setup/dice), shown and written down before this; else random ones.
         val given = b.optString("words").trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
         val words = if (given.isNotEmpty()) given.also { require(Bip39.isValid(it)) { "These words are not a valid BIP-39 seed (a word is wrong or out of order)." } }
             else Bip39.fromEntropy(ByteArray(if (b.optInt("count", 12) == 24) 32 else 16).also { rnd.nextBytes(it) })
-        finishHot(ex, words, b.optString("passphrase"), b.getString("password"), null, restored = false)
+        finishHot(ex, words, b.optString("passphrase"), b.getString("password"), null, restored = false, existing = existing)
         // The new words are shown once, to be written down.
     }
 
@@ -1139,20 +1285,22 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     }
 
     private fun setupRestore(ex: HttpExchange, b: JSONObject) {
-        requireNoWallet()
+        val existing = beginAdd(ex, b, HOT)
         val words = b.getString("words").trim().lowercase().split(Regex("\\s+"))
         require(Bip39.isValid(words)) { "These words are not a valid BIP-39 seed (a word is wrong or out of order)." }
-        finishHot(ex, words, b.optString("passphrase"), b.getString("password"), b.optLong("since", 0).takeIf { it > 0 }, restored = true)
+        finishHot(ex, words, b.optString("passphrase"), b.getString("password"), b.optLong("since", 0).takeIf { it > 0 }, restored = true, existing = existing)
     }
 
-    private fun finishHot(ex: HttpExchange, words: List<String>, passphrase: String, password: String, since: Long?, restored: Boolean) {
-        val rk = Vault.newRobloKey()
+    private fun finishHot(ex: HttpExchange, words: List<String>, passphrase: String, password: String, since: Long?, restored: Boolean,
+                          existing: Vault.Secret? = null) {
+        // Beside a watch-only or JAM wallet: the same password, and ROBLO's robots stay (their key is kept).
+        val rk = existing?.robloKey ?: Vault.newRobloKey()
         vault.store(words, passphrase, password, rk)
         val s = Vault.Secret(words, passphrase, rk)
         roblo.unlocked(rk)
         val created = if (restored) null else runCatching { rpc.height() }.getOrNull()
         saveCfg {
-            it.put("mode", "hot").put("type", "P2WPKH").put("accountKey", Spend.accountKey(s, ScriptType.P2WPKH))
+            it.put("mode", "hot").put("type", "P2WPKH").put("accountKey", Spend.accountKey(s, ScriptType.P2WPKH)).put("view", HOT)
             // Where a new wallet's history starts: the Ark deposit needs no older scan.
             if (created != null) it.put("createdHeight", created) else it.remove("createdHeight")
         }
@@ -1160,7 +1308,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         ark.unlocked(s)
         saveCfg { it.put("accountKeyTr", Spend.accountKey(s, ScriptType.P2TR)) }
         openWallet(since, restored)
-        newSession(ex)
+        if (existing == null) newSession(ex)
         reply(ex, 200, JSONObject().put("ok", true).apply { if (!restored) put("words", words.joinToString(" ")) })
     }
 
@@ -1171,18 +1319,99 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     }
 
     private fun setupWatch(ex: HttpExchange, b: JSONObject) {
-        requireNoWallet()
+        val existing = beginAdd(ex, b, WATCH)
         val key = b.getString("key").trim().replace(Regex("\\s"), "")
         val parsed = runCatching { Bip32.parseExtendedPubKey(key) }.getOrElse { error(it.message ?: "Not an extended public key.") }
         // A ypub/zpub says its addresses; a plain xpub doesn't, so its type is asked (as the app since 1.2.4).
         val t = if (parsed.scriptType != ScriptType.P2PKH) parsed.scriptType
             else chosenType(b) ?: error("A plain xpub doesn't say which addresses it makes: pick the type your wallet uses.")
-        val rk = Vault.newRobloKey()
-        vault.store(listOf("watch-only"), "", b.getString("password"), rk)
-        roblo.unlocked(rk)
-        saveCfg { it.put("mode", "watch").put("type", t.name).put("accountKey", key) }
-        openWallet(b.optLong("since", 0).takeIf { it > 0 }, restored = true)
-        newSession(ex)
+        if (existing == null) {
+            val rk = Vault.newRobloKey()
+            vault.store(listOf("watch-only"), "", b.getString("password"), rk)
+            roblo.unlocked(rk)
+        }
+        saveCfg { it.put("watch", JSONObject().put("type", t.name).put("accountKey", key)).put("view", WATCH) }
+        openWatch(b.optLong("since", 0).takeIf { it > 0 }, restored = true)
+        if (existing == null) newSession(ex)
+        reply(ex, 200, ok())
+    }
+
+    /**
+     * 🫙 JAM: Jam's export (Settings › View in Kilowallet, `kilowallet-jm:v1:…`) as the third wallet.
+     * [b] `since`: unix time to look back from (else from the oldest coin it holds).
+     */
+    private fun setupJam(ex: HttpExchange, b: JSONObject) {
+        val existing = beginAdd(ex, b, JAM)
+        val text = b.getString("export").trim()
+        com.kilombino.pyblockwatch.data.JoinMarket.parse(text, NodeWallet.testnet)
+        if (existing == null) {
+            val rk = Vault.newRobloKey()
+            vault.store(listOf("watch-only"), "", b.getString("password"), rk)
+            roblo.unlocked(rk)
+        }
+        saveJam(text, b)
+        if (existing == null) newSession(ex)
+        reply(ex, 200, ok())
+    }
+
+    /** Import again from Jam (a new bond): the new export replaces the old one, in a node wallet of its own. */
+    private fun jamImport(ex: HttpExchange, b: JSONObject) {
+        require(hasJam()) { "Import the JoinMarket wallet first." }
+        val text = b.getString("export").trim()
+        val e = com.kilombino.pyblockwatch.data.JoinMarket.parse(text, NodeWallet.testnet)
+        val old = jam
+        if (old != null && old.export.encode() != e.encode()) old.unload()
+        saveJam(text, b)
+        reply(ex, 200, jamJson())
+    }
+
+    private fun saveJam(text: String, b: JSONObject) {
+        val since = b.optLong("since", 0).takeIf { it > 0 } ?: jamCfg()?.takeIf { it.has("since") && !it.isNull("since") }?.getLong("since")
+        saveCfg { it.put("jam", JSONObject().put("export", text).put("since", since ?: JSONObject.NULL)).put("view", JAM) }
+        openJam()
+    }
+
+    /**
+     * Forget one wallet (as the app's FORGET in each wallet's settings). The others stay, and so do
+     * the password and ROBLO's robots; forgetting the last one empties the server as before 0.13.0.
+     */
+    private fun forget(ex: HttpExchange, b: JSONObject, which: String) {
+        require(has(which)) { "There is no such wallet here." }
+        val s = recheck(b)
+        when (which) {
+            HOT -> {
+                require(coinjoin.live().isEmpty()) { "A coin of this wallet is in a coinjoin round: leave the pool first." }
+                require(!joinblaket.running) { JoinBlaket.BUSY }
+                require(RobloWallet.request.value == null) { "Roblosats is waiting for this wallet (a payment or an address): answer it first." }
+                coinjoin.clear()
+                // The Ark wallet goes too, but its folder is only set aside: it may still hold coins.
+                ark.forget()
+                saveCfg { for (k in listOf("accountKey", "accountKeyTr", "mode", "type", "createdHeight", "keyOrigin")) it.remove(k) }
+                hot.wallet = null; hot.walletTr = null; secret = null
+            }
+            WATCH -> {
+                require(RobloWallet.request.value == null) { "Roblosats is waiting for this wallet (a payment or an address): answer it first." }
+                saveCfg { it.remove("watch") }
+                watch.wallet = null
+            }
+            JAM -> {
+                jam?.unload()
+                saveCfg { it.remove("jam") }
+                jam = null; jamError = null
+                File(dir, "jam/jam-state.json").delete()
+            }
+        }
+        if (!hasAny()) {
+            // The last one: as before 0.13.0, the vault and Roblosats' robots (their key was in it) go too.
+            roblo.forget()
+            File(dir, "vault.json").delete()
+            saveCfg { it.remove("view") }
+            secret = null; token = null
+        } else {
+            // The words leave the vault; the password and ROBLO's key stay.
+            if (which == HOT) vault.store(listOf("watch-only"), "", b.getString("password"), s.robloKey)
+            saveCfg { it.put("view", listOf(HOT, WATCH, JAM).first { id -> has(id) }) }
+        }
         reply(ex, 200, ok())
     }
 
@@ -1191,28 +1420,98 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             Thread.sleep(1500) // slows guessing down
             return reply(ex, 403, err("Wrong password."))
         }
-        secret = if (mode() == "hot") s else null
+        secret = if (hasHot()) s else null
         // ROBLO's store key: in the vault since 0.12.0; a vault from before gets one now (same password).
         val rk = s.robloKey ?: Vault.newRobloKey().also { k -> vault.store(s.words, s.passphrase, b.getString("password"), k) }
         roblo.unlocked(rk)
         // Ark runs with the words: it starts (or goes on) once unlocked, and keeps running after a lock.
-        if (mode() == "hot") { ark.unlocked(s); runCatching { ensureTaproot(s) } }
+        if (hasHot()) { ark.unlocked(s); runCatching { ensureTaproot(s) } }
         newSession(ex)
         reply(ex, 200, ok())
     }
 
-    // ------------------------------------------------------------------ JSON
+    // ------------------------------------------------------------------ 🫙 JAM
 
-    private fun settingsJson() = cfg().let { c ->
-        JSONObject().put("streetDefault", c.optBoolean("streetDefault", true)).put("prices", c.optBoolean("prices", true))
-            .put("explorer", c.optString("explorer", "https://mempool.kilombino.com")).put("keyOrigin", c.optString("keyOrigin"))
+    /** Bond alerts every 15 minutes (the app's JamWatch.alerts): StartOS notifications, Telegram, the page. */
+    private fun jamAlerts() {
+        val j = jam ?: return
+        if (!chain.ok || jamImporting || j.scanning()) return
+        val v = j.view()
+        j.alerts(v.bondStates, System.currentTimeMillis() / 1000) { t, x -> coinjoin.emit(t, x, null) }
     }
 
-    private fun walletJson(w: NodeWallet): JSONObject {
-        val o = JSONObject().put("mode", mode()).put("type", type().name).put("node", w.name)
-        walletError?.let { return o.put("error", it) }
-        if (importing) return o.put("importing", true)
-        val bals = runCatching { wallets().map { it to it.balance() } }.getOrElse { return o.put("error", it.message ?: "node error") }
+    private fun jamJson(): JSONObject {
+        val c = jamCfg() ?: return JSONObject().put("imported", false)
+        val o = JSONObject().put("imported", true).put("since", c.opt("since") ?: JSONObject.NULL)
+        market?.let { m -> o.put("price", JSONObject().put("usd", m.optDouble("xbtUsd")).put("eur", m.optDouble("xbtEur"))
+            .put("perUsd", m.optJSONObject("fiatPerUsd") ?: JSONObject())) }
+        o.put("settings", settingsJson(hot))
+        jamError?.let { return o.put("error", it) }
+        val j = jam ?: return o.put("importing", true)
+        o.put("node", j.name).put("network", j.export.network).put("fingerprint", j.export.fingerprint ?: JSONObject.NULL)
+            .put("coinType", j.export.coinType)
+        if (jamImporting || j.scanning()) return o.put("importing", true)
+        val v = runCatching { j.view() }.getOrElse { return o.put("error", it.message ?: "node error") }
+        val now = System.currentTimeMillis() / 1000
+        runCatching { j.alerts(v.bondStates, now) { t, x -> coinjoin.emit(t, x, null) } }
+        fun coin(c: com.kilombino.pyblockwatch.data.JamLedger.Coin) = JSONObject().put("txid", c.txid).put("vout", c.vout).put("value", c.value)
+            .put("address", c.address).put("path", c.path).put("jar", c.jar ?: JSONObject.NULL).put("chainIndex", c.chainIndex)
+            .put("confirmations", c.confirmations).put("pending", c.pending).put("bond", c.bond)
+        val jars = JSONArray()
+        for (jar in 0..4) {
+            val cs = v.coins.filter { it.jar == jar && !it.bond }
+            jars.put(JSONObject().put("jar", jar).put("name", com.kilombino.pyblockwatch.data.JoinMarket.JARS[jar]).put("total", cs.sumOf { it.value })
+                .put("coins", JSONArray(cs.map { coin(it) })))
+        }
+        val states = v.bondStates.associateBy { it.bond.timenumber }
+        val bonds = JSONArray(j.bonds.map { s ->
+            val st = states[s.bond.timenumber]
+            val coinOf = st?.txid?.let { id -> v.coins.firstOrNull { "${it.txid}:${it.vout}" == id } }
+            JSONObject().put("timenumber", s.bond.timenumber).put("locktime", s.bond.locktime)
+                .put("date", com.kilombino.pyblockwatch.data.JoinMarket.date(s.bond.locktime))
+                .put("address", s.address).put("path", s.path)
+                .put("status", st?.status(now)?.name ?: JSONObject.NULL)
+                .put("value", st?.value ?: JSONObject.NULL).put("extraValue", st?.extraValue ?: 0)
+                .put("coin", st?.txid ?: JSONObject.NULL).put("confirmations", coinOf?.confirmations ?: 0)
+                .put("confirmationTime", st?.confirmationTime ?: JSONObject.NULL)
+                .put("zeroAt", st?.zeroAt ?: JSONObject.NULL).put("currentValue", st?.currentValue(now) ?: JSONObject.NULL)
+                .put("days", ((s.bond.locktime - now + 86_399) / 86_400))
+                .put("alert", st?.let { com.kilombino.pyblockwatch.data.JoinMarket.alertFor(it, now)?.name } ?: JSONObject.NULL)
+        })
+        val e = v.earnings
+        o.put("height", v.height).put("total", v.total).put("unconfirmed", v.unconfirmed).put("bondTotal", v.bondTotal)
+            .put("jars", jars).put("bonds", bonds)
+            .put("bondCoins", JSONArray(v.coins.filter { it.bond }.map { coin(it) }))
+            .put("earnings", JSONObject().put("total", e.total).put("count", e.count).put("joins", JSONArray(e.joins.map { m ->
+                JSONObject().put("txid", m.txid).put("earned", m.earned).put("jar", m.jar ?: JSONObject.NULL).put("amount", m.amount)
+                    .put("equalOutputs", m.equalOutputs).put("confirmations", m.confirmations).put("pending", m.pending)
+            })).put("perJar", JSONArray((0..4).map { e.forJar(it).let { f -> JSONObject().put("total", f.total).put("count", f.count) } })))
+            .put("transactions", JSONArray(v.moves.map { m ->
+                JSONObject().put("txid", m.txid).put("confirmations", m.confirmations).put("time", m.time).put("net", m.net)
+                    .put("jars", JSONObject().also { jo -> m.jars.forEach { (k, n) -> jo.put(k.toString(), n) } })
+                    .put("fee", m.fee?.takeIf { f -> m.net < 0 && f <= -m.net } ?: JSONObject.NULL)
+            }))
+            .put("unlockWarningDays", com.kilombino.pyblockwatch.data.JoinMarket.UNLOCK_WARNING_S / 86_400)
+        return o
+    }
+
+    // ------------------------------------------------------------------ JSON
+
+    private fun keyOrigin(sl: Slot): String = if (sl.isHot) cfg().optString("keyOrigin") else watchCfg()?.optString("keyOrigin").orEmpty()
+    private fun saveKeyOrigin(sl: Slot, origin: String) = saveCfg { c ->
+        if (sl.isHot) c.put("keyOrigin", origin) else c.optJSONObject("watch")?.put("keyOrigin", origin)
+    }
+
+    private fun settingsJson(sl: Slot) = cfg().let { c ->
+        JSONObject().put("streetDefault", c.optBoolean("streetDefault", true)).put("prices", c.optBoolean("prices", true))
+            .put("explorer", c.optString("explorer", "https://mempool.kilombino.com")).put("keyOrigin", keyOrigin(sl))
+    }
+
+    private fun walletJson(sl: Slot, w: NodeWallet): JSONObject {
+        val o = JSONObject().put("mode", sl.id).put("type", (if (sl.isHot) type() else watchType()).name).put("node", w.name)
+        sl.error?.let { return o.put("error", it) }
+        if (sl.importing) return o.put("importing", true)
+        val bals = runCatching { sl.wallets().map { it to it.balance() } }.getOrElse { return o.put("error", it.message ?: "node error") }
         val conf = bals.sumOf { it.second.confirmed }; val pending = bals.sumOf { it.second.pending }
         // Mined rewards still maturing: not in the balance, never spendable, shown apart.
         val immature = bals.sumOf { it.second.immature }
@@ -1223,7 +1522,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             Maturity.json(immature, coins, tip, Maturity.pace(rpc, tipHash, tip))
         }.getOrElse { JSONObject().put("total", immature).put("coins", JSONArray()).put("estimate", true) }
         // One movement per transaction: one that touches both accounts adds up what it did to each.
-        val txs = wallets().flatMap { x -> runCatching { x.transactions() }.getOrDefault(emptyList()) }
+        val txs = sl.wallets().flatMap { x -> runCatching { x.transactions() }.getOrDefault(emptyList()) }
             .groupBy { it.txid }.values.map { g ->
                 NodeWallet.Tx(g[0].txid, g.sumOf { it.net }, g.maxOf { it.confirmations }, g.maxOf { it.time }, g.mapNotNull { it.fee }.maxOrNull())
             }.sortedWith(compareBy({ it.confirmations > 0 }, { if (it.confirmations > 0) it.confirmations.toLong() else -it.time }))
@@ -1239,25 +1538,29 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 .put("time", t.time).put("left", left).put("fee", fee ?: JSONObject.NULL))
             left -= t.net
         }
-        val utxos = wallets().flatMap { it.utxos() }.sortedByDescending { it.value }
+        val utxos = sl.wallets().flatMap { it.utxos() }.sortedByDescending { it.value }
         val (ri, ra) = w.receive()
         val locked = coinjoin.lockedOutpoints(); val mixed = coinjoin.mixedScripts()
         o.put("confirmed", conf).put("pending", pending).put("immature", immature).put("transactions", txArr)
             .apply { maturing?.let { put("maturing", it) } }
             .put("coins", JSONArray(utxos.map { u ->
                 JSONObject().put("outpoint", u.outpoint).put("value", u.value).put("confirmations", u.confirmations)
-                    .put("address", walletOf(u).address(u.branch, u.index)).put("change", u.branch == 1)
+                    .put("address", sl.walletOf(u).address(u.branch, u.index)).put("change", u.branch == 1)
                     .put("type", if (u.type == ScriptType.P2TR) "p2tr" else "p2wpkh")
                     // Its derivation path, as the app lists addresses ("m/84'/0'/0'/0/3").
-                    .put("path", "m/${purposeOf(walletOf(u).type)}'/0'/0'/${u.branch}/${u.index}")
-                    .put("mixed", isMixed(w, u, mixed)).put("inRound", u.outpoint in locked)
+                    .put("path", "m/${purposeOf(sl.walletOf(u).type)}'/0'/0'/${u.branch}/${u.index}")
+                    .put("mixed", isMixed(sl, u, mixed)).put("inRound", u.outpoint in locked)
             }))
             .put("receive", JSONObject().put("index", ri).put("address", ra).put("path", "${ri}"))
-            .put("taproot", walletTr != null)
-            .apply { walletTr?.receive()?.let { (ti, ta) -> put("receiveTr", JSONObject().put("index", ti).put("address", ta)) } }
+            .put("taproot", sl.walletTr != null)
+            .apply { sl.walletTr?.receive()?.let { (ti, ta) -> put("receiveTr", JSONObject().put("index", ti).put("address", ta)) } }
             .put("height", runCatching { rpc.height() }.getOrDefault(0))
-            .put("accountKey", cfg().optString("accountKey"))
-            .put("settings", settingsJson())
+            // A pruned node: coins older than its blocks (found in its UTXO set), and whether that look is still going.
+            .put("pruned", NodeWallet.pruneHeight(rpc) ?: JSONObject.NULL)
+            .put("older", JSONObject().put("count", sl.wallets().sumOf { x -> runCatching { x.olderCoins().size }.getOrDefault(0) })
+                .put("pending", sl.wallets().any { it.olderPending }))
+            .put("accountKey", if (sl.isHot) cfg().optString("accountKey") else watchCfg()?.optString("accountKey").orEmpty())
+            .put("settings", settingsJson(sl))
             .put("contacts", cfg().optJSONArray("contacts") ?: JSONArray())
         market?.let { m -> o.put("price", JSONObject().put("usd", m.optDouble("xbtUsd")).put("eur", m.optDouble("xbtEur"))
             .put("perUsd", m.optJSONObject("fiatPerUsd") ?: JSONObject())) }
@@ -1271,7 +1574,11 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     })
 
     companion object {
-        const val VERSION = "0.12.1"
+        const val VERSION = "0.13.0"
+        /** The three wallets of the switch at the top, as the app's: 🔥 HOT, 👁 WATCH, 🫙 JAM. */
+        const val HOT = "hot"
+        const val WATCH = "watch"
+        const val JAM = "jam"
         /** How far (per branch) a replaced transaction's coins are looked up in this wallet. */
         const val OURS = 400
 
