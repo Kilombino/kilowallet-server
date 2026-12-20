@@ -94,13 +94,15 @@ async function jbPay(f, box) {
   // A script or Taproot address: paid, but its output stands out among the CoinJoin's bc1q ones. Asked first.
   if (jbKind(f.to) === 'odd' && !(await jbAskStandsOut())) return;
   const req = { to: cleanDest(f.to), amount: Number(f.amount || 0), rate: Number(String(f.rate || '1').replace(',', '.')) || 1,
-    coins: f.coinControl ? [...f.coins] : [] };
+    coins: f.coinControl ? [...f.coins] : [],
+    // MAX filled the amount: a sweep of these coins, no change (Kilowallet 1.7.7).
+    sweep: !!f.max };
   try { await api('joinblaket/precheck', req); }
   catch (e) { J.error = e.message; return jbDraw(box); }
   let pw; try { pw = await askPassword('Pay through JoinBlaket', 'Unlock to let the CoinJoin use your coins'); } catch { return; }
   try {
     const r = await api('joinblaket/start', Object.assign({ password: pw }, req));
-    J.round = r.round; J.copied = false;
+    J.round = r.round; J.copied = false; J.celebrated = false;
     S.sheet = null; S.form = null; render();
     jbOpen();
   } catch (e) { J.error = e.message; if (box.isConnected) jbDraw(box); }
@@ -147,9 +149,14 @@ function jbSheet() {
       t(p.makers.length === 1 ? '1 maker with a fidelity bond' : `${p.makers.length} makers with a fidelity bond`, soft),
       p.makers.map((mk, i) => t(`maker ${i + 1}: fee ${groupSats(mk.fee)} sats`, small)),
       t(`Makers' fees: ${groupSats(p.makerFees)} sats`, soft),
-      t(`Mining fee: about ${groupSats(p.miningFeeEstimate)} sats, at most ${groupSats(p.miningFeeMax)} sats (${p.feeRate.toFixed(2)} sat/vB)`, soft),
-      t(`Total cost: about ${groupSats(p.totalEstimate)} sats, at most ${groupSats(p.totalMax)} sats`, 'bm', { style: { color: accent } }),
-      t(`From ${p.inputs} coin(s) of yours (${groupSats(p.inputTotal)} sats); the change comes back to this wallet.`, small),
+      // A sweep (MAX, Kilowallet 1.7.7): the amount is everything after the makers' real fees and the mining fee; no change.
+      p.sweep ? [t(`Amount sent: ${groupSats(p.amount)} sats`, 'bm c-main'),
+        t(`Mining fee: ${groupSats(p.miningFeeMax)} sats (${p.feeRate.toFixed(2)} sat/vB)`, soft),
+        t(`Total cost: ${groupSats(p.totalMax)} sats`, 'bm', { style: { color: accent } }),
+        t(`All of ${p.inputs} coin(s) of yours (${groupSats(p.inputTotal)} sats) go: no change.`, small)]
+      : [t(`Mining fee: about ${groupSats(p.miningFeeEstimate)} sats, at most ${groupSats(p.miningFeeMax)} sats (${p.feeRate.toFixed(2)} sat/vB)`, soft),
+        t(`Total cost: about ${groupSats(p.totalEstimate)} sats, at most ${groupSats(p.totalMax)} sats`, 'bm', { style: { color: accent } }),
+        t(`From ${p.inputs} coin(s) of yours (${groupSats(p.inputTotal)} sats); the change comes back to this wallet.`, small)],
       p.makers.length === 1 ? t('With a single maker, that maker can link your coin to your payment.', 'bs c-warn') : null,
       t('Nothing about your coins has left this server yet. If a maker drops out, another may take its place within these fees.', small),
       spacer(4),
@@ -157,6 +164,7 @@ function jbSheet() {
       tbtn('CANCEL', COLORS.faint, () => api('joinblaket/cancel', {}).then(jbPoll).catch(er => toast(er.message)), 'bs', { full: true }));
   } else if (r) {
     if (r.kind === 'sent') {
+      if (!J.celebrated) { J.celebrated = true; celebrate('joinblaket', groupSats(v.amount) + ' sats'); }
       kids.push(t(r.seen ? 'Done: the CoinJoin was broadcast.' : "Sent to the makers; your server doesn't show it yet.", 'bm c-good'),
         t(`${r.makers} maker(s) · makers' fees ${groupSats(r.makerFees)} sats · mining fee ${groupSats(r.txFee)} sats`, soft),
         t(`Total cost: ${groupSats(r.makerFees + r.txFee)} sats`, soft),

@@ -250,7 +250,7 @@ function arkSend(st, accent) {
       let pw; try { pw = await askPassword('Send from Ark', 'Confirm it is you'); } catch { return; }
       const body = { to: f.to, amount: Number(f.amount || 0), approved: r.total, fromDeposit: f.fromDeposit, coins: f.choose ? [...f.picked] : [], password: pw };
       K.sheet = null; K.send = null;
-      arkDo('Sending…', () => api('ark/send', body).then(x => x.message));
+      arkDo('Sending…', () => api('ark/send', body).then(x => { celebrate('ark', groupSats(body.amount) + ' sats'); return x.message; }));
     } });
     if (concern) parts.push(feeGate(concern, gate, () => { send.disabled = !gate.ok; }));
     if (!r.problem) parts.push(send);

@@ -539,7 +539,7 @@ function aboutDialog() {
 function walletScreen() {
   const accent = accentNow();
   const top = h('div', { class: 'row', id: 'roblo-top' }, h('div', { class: 'grow row' }, walletSwitch(accent)),
-    tbtn(R(S.showSettings ? '✕' : '⚙'), COLORS.soft, () => toggleSettings(), 'tm', { style: { padding: '8px 6px', fontSize: '18px' } }),
+    S.showSettings ? tbtn(R('✕'), COLORS.soft, () => toggleSettings(false), 'tm', { style: { padding: '8px 6px', fontSize: '18px' } }) : null,
     h('button', { class: 'iconbtn', 'aria-label': 'Close Kilowallet?', onclick: quitDialog }, powerGlyph()),
     hspace(4), h('img', { src: 'logo.png', class: 'logo', width: 34, height: 34, alt: '', onclick: aboutDialog }));
   const parts = [spacer(28), top];
@@ -547,18 +547,17 @@ function walletScreen() {
   if (S.view === 'jam' && !RB.on) return jamScreen(parts);
   if (S.showSettings) {
     parts.push(settingsPanel(accent), isHot() ? hotWordsPanel(accent) : null, spacer(30));
-    return h('div', { class: 'screen', style: { '--a': accent } }, parts);
+    return h('div', { class: 'screen withnav', style: { '--a': accent } }, parts, bottomNav());
   }
   // 🤖 ROBLO: the top bar, and the Roblosats client below it (its iframe lives outside this screen).
   if (RB.on) { const v = robloView(); return h('div', { class: 'screen', style: { '--a': ROBLO_ACCENT } }, parts, v ? [v] : []); }
   // A watch-only wallet stays that: no Ark, no coinjoin (it cannot sign).
   if (!isHot() && S.tab !== 'btc') S.tab = 'btc';
-  parts.push(advancedTabs());
   if (S.tab === 'coinjoin') parts.push(coinjoinScreen(COLORS.cj));
   else if (S.tab === 'ark') parts.push(arkView(COLORS.ark));
   else parts.push(btcTab(accent));
   parts.push(spacer(30));
-  return h('div', { class: 'screen', style: { '--a': accent } }, parts);
+  return h('div', { class: 'screen withnav', style: { '--a': accent } }, parts, bottomNav());
 }
 
 /**
@@ -650,6 +649,20 @@ function toggleSettings(open = !S.showSettings) {
   render(); window.scrollTo(0, 0);
 }
 window.addEventListener('popstate', () => { if (S.showSettings) { S.showSettings = false; render(); } });
+
+/**
+ * The bar at the bottom (Kilowallet 1.7.7): 🔥 HOT (👁 WATCH for a watch-only wallet) · 🌀 Pools ·
+ * ⛵ Ark · ⚙ Settings; the one shown in a pill of its colour. The server has no Lightning node.
+ */
+function bottomNav() {
+  const wallet = !S.showSettings && S.tab === 'btc';
+  const items = [[isHot() ? '🔥' : '👁', isHot() ? 'HOT' : 'WATCH', wallet, COLORS.btc, () => { toggleSettings(false); openTab('btc'); }]];
+  if (isHot()) items.push(['🌀', 'Pools', !S.showSettings && S.tab === 'coinjoin', COLORS.cj, () => { toggleSettings(false); openTab('coinjoin'); }],
+    ['⛵', 'Ark', !S.showSettings && S.tab === 'ark', COLORS.ark, () => { toggleSettings(false); openTab('ark'); }]);
+  items.push(['⚙', 'Settings', !!S.showSettings, COLORS.btc, () => toggleSettings(true)]);
+  return h('div', { class: 'bottomnav' }, h('div', { class: 'bar' }, items.map(([ic, name, on, c, go]) =>
+    h('div', { class: 'it' + (on ? ' on' : ''), style: { '--tc': c }, onclick: go }, h('div', { class: 'ic' }, R(ic)), h('div', {}, tr(name))))));
+}
 
 /** BTC | COINJOIN | ARK (AdvancedTabs): each its symbol over its name; the server has no Lightning node. */
 function advancedTabs() {
@@ -1019,7 +1032,8 @@ function reviewView(d, accent) {
       let pw; try { pw = await askPassword(d.cancels ? 'Cancel payment' : d.replaces || d.cpfpParent ? 'Speed up payment' : 'Confirm payment', d.cancels ? 'Unlock to sign the cancellation' : d.replaces || d.cpfpParent ? 'Unlock to sign the speed-up' : 'Unlock to sign and send'); } catch { return; }
       sign.disabled = true;
       api('send/confirm', { draft: d.draft, password: pw, acceptFee: fee.ok, acceptMix: mix.ok })
-        .then(r => { S.sent = { txid: r.txid, to: d.to, kind: d.cancels ? 'cancel' : d.cpfpParent ? 'cpfp' : d.replaces ? 'rbf' : 'send' }; S.draft = null; S.form = null; loadWallet().then(render).catch(() => {}); render(); })
+        .then(r => { S.sent = { txid: r.txid, to: d.to, kind: d.cancels ? 'cancel' : d.cpfpParent ? 'cpfp' : d.replaces ? 'rbf' : 'send' }; S.draft = null; S.form = null; loadWallet().then(render).catch(() => {}); render();
+          if (S.sent.kind === 'send') celebrate('onchain', groupSats(draftTotal(d)) + ' sats'); })
         .catch(e => { sign.disabled = false; toast(e.message); });
     });
     return [lines, spacer(10), sign, edit];
@@ -1052,7 +1066,8 @@ function psbtView(d, accent) {
     row('gap8', tbtn('PASTE', accent, async () => { try { back.input.value = (await navigator.clipboard.readText()).trim(); } catch { toast('Paste it into the box.'); } }),
       tbtn('OPEN FILE', accent, () => file.click())),
     btn('BROADCAST', { full: true, cls: 'tm', onclick: () => api('psbt/import', { draft: d.draft, psbt: back.input.value })
-      .then(r => { S.sent = { txid: r.txid, to: d.to, kind: 'send' }; S.draft = null; S.psbt = null; S.form = null; loadWallet().then(render).catch(() => {}); render(); }).catch(e => toast(e.message)) }),
+      .then(r => { S.sent = { txid: r.txid, to: d.to, kind: 'send' }; S.draft = null; S.psbt = null; S.form = null; loadWallet().then(render).catch(() => {}); render();
+        celebrate('onchain', groupSats(draftTotal(d)) + ' sats'); }).catch(e => toast(e.message)) }),
     tbtn('cancel', COLORS.faint, () => { S.psbt = null; S.draft = null; render(); }, 'bs', { full: true })];
 }
 
@@ -1084,6 +1099,9 @@ function saveContactPrompt(dest, accent) {
  * to the recipient with the fee apart; "−210 sats · fee only (to your own addresses)"; "−50 210 sats · fee incl."
  * when the fee isn't known (a round with other people's coins).
  */
+/** What a draft pays its recipients (one, or a batch). */
+function draftTotal(d) { return (d && d.recipients && d.recipients.length ? d.recipients.reduce((a, r) => a + (r.amount || 0), 0) : (d && d.amount)) || 0; }
+
 function movementAmount(tx, inTab) {
   // In the ACTIVITY tab amounts follow the balance's sats/BTC switch; the fee stays in sats, named after an amount in BTC.
   const a = v => inTab ? balAmount(v) : groupSats(v) + ' sats';
@@ -1208,6 +1226,10 @@ function settingsPanel(accent) {
     t('Language', 'bm c-main'),
     h('div', { class: 'row wrap gap6' }, chip('Automatic', I18N.choice === I18N.AUTO, () => i18nSet(I18N.AUTO).then(render)),
       I18N.LANGUAGES.map(([code, name]) => chip(name, I18N.choice === code, () => i18nSet(code).then(render), true))),
+    spacer(10),
+    // The chimes when a payment goes out or comes in (1.7.7), kept by this browser.
+    settingRow('Payment sounds', 'A little chime when a payment goes out and when one comes in, in this browser.',
+      sw(soundsOn(), v => { try { localStorage.setItem('kw.sounds', v ? '1' : '0'); } catch {} if (v) chime('received'); render(); })),
     spacer(10)];
   if (hot) {
     const ark = K.st || {};

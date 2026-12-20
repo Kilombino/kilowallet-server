@@ -305,7 +305,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
 
     private val types = mapOf("html" to "text/html; charset=utf-8", "js" to "application/javascript; charset=utf-8",
         "css" to "text/css; charset=utf-8", "png" to "image/png", "json" to "application/manifest+json", "svg" to "image/svg+xml",
-        "woff2" to "font/woff2")
+        "woff2" to "font/woff2", "wav" to "audio/wav")
 
     private fun static(ex: HttpExchange, name: String) {
         // The page, its fonts and the app's language tables (i18n/<lang>.json, from the Kilowallet submodule).
@@ -703,7 +703,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 joinblaket.precheck(coins, unconfirmed, amount)?.let { error(it) }
                 val sec = recheck(b)
                 val rate = b.optDouble("rate", 1.0).takeIf { it > 0 } ?: 1.0
-                joinblaket.start(sec, w, coins, to, amount, rate, rpc.height())
+                joinblaket.start(sec, w, coins, to, amount, rate, rpc.height(), sweep = b.optBoolean("sweep", false))
                 reply(ex, 200, JSONObject().put("round", joinblaket.viewJson() ?: JSONObject.NULL))
             }
             "/api/joinblaket/answer" -> { joinblaket.answer(b.optBoolean("yes")); reply(ex, 200, ok()) }

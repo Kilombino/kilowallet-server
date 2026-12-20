@@ -69,7 +69,8 @@ class JoinBlaket(
     private val config: TakerConfig = TakerConfig(network = network),
 ) {
     class View(
-        val amount: Long, val recipient: String, val startedAt: Long,
+        /** What is paid; a sweep's real amount once its plan is known (Kilowallet 1.7.7). */
+        @Volatile var amount: Long, val recipient: String, val startedAt: Long,
         @Volatile var step: TakerStep? = null,
         @Volatile var plan: TakerPlan? = null,
         @Volatile var result: TakerResult? = null,
@@ -213,7 +214,9 @@ class JoinBlaket(
      * can't start; the round's own failures end up in its [View.result].
      */
     @Synchronized fun start(secret: Vault.Secret, w: NodeWallet, coins: List<NodeWallet.Utxo>, recipient: String, amount: Long,
-                            feeRate: Double, tip: Int): View {
+                            feeRate: Double, tip: Int,
+                            /** MAX (Kilowallet 1.7.7): every sat of [coins], no change; [amount] is only a hint. */
+                            sweep: Boolean = false): View {
         check(!running) { BUSY }
         require(torSocks != null) { NO_TOR }
         require(w.type == ScriptType.P2WPKH) { NOT_SUPPORTED }
@@ -230,7 +233,7 @@ class JoinBlaket(
         }
         // A fresh change address of this wallet, taken now: no other send or pool can be given it.
         val change = w.freshChange().second
-        val request = TakerRequest(networkAddress(to, recipient), amount, feeRate, takerCoins, network.p2wpkhAddress(change))
+        val request = TakerRequest(networkAddress(to, recipient), amount, feeRate, takerCoins, network.p2wpkhAddress(change), sweep = sweep)
         val r = Round(request, View(amount, recipient.trim(), System.currentTimeMillis() / 1000)) { w.noteSent(it) }
         round = r
         r.job = scope.launch {
@@ -268,7 +271,7 @@ class JoinBlaket(
         r.answer = null; r.job = null
         if (result is TakerResult.Sent) runCatching { r.noteSent(result.txid) }
         // The keys go with the request: only the view stays, until the page dismisses it.
-        round = Round(TakerRequest(r.request.recipient, r.request.amount, r.request.feeRate, emptyList(), r.request.changeAddress), r.view, r.noteSent)
+        round = Round(TakerRequest(r.request.recipient, r.request.amount, r.request.feeRate, emptyList(), r.request.changeAddress, sweep = r.request.sweep), r.view, r.noteSent)
         System.err.println("JoinBlaket: " + when (result) {
             is TakerResult.Sent -> "sent ${result.txid} (${result.makers} makers, makers' fees ${result.makerFees}, mining fee ${result.txFee})"
             is TakerResult.Failed -> "failed: ${result.reason}${result.detail?.let { " ($it)" } ?: ""}"
@@ -286,6 +289,7 @@ class JoinBlaket(
             val d = CompletableDeferred<Boolean>()
             r.answer = d
             r.view.plan = plan
+            r.view.amount = plan.amount
             return try { d.await().also { if (it) r.view.confirmedMakers = plan.makers.size } } finally { r.view.plan = null }
         }
 
@@ -359,7 +363,7 @@ class JoinBlaket(
             o.put("plan", JSONObject().put("amount", p.amount).put("makers", JSONArray(p.makers.map { JSONObject().put("fee", it.fee).put("bond", it.bondValue) }))
                 .put("makerFees", p.makerFees).put("inputs", p.inputs).put("inputTotal", p.inputTotal).put("feeRate", p.feeRate)
                 .put("miningFeeEstimate", p.miningFeeEstimate).put("miningFeeMax", p.miningFeeMax)
-                .put("totalEstimate", p.totalEstimate).put("totalMax", p.totalMax))
+                .put("totalEstimate", p.totalEstimate).put("totalMax", p.totalMax).put("sweep", p.sweep))
         }
         when (val r = v.result) {
             is TakerResult.Sent -> o.put("result", JSONObject().put("kind", "sent").put("txid", r.txid).put("makers", r.makers)

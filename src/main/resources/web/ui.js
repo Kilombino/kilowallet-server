@@ -41,7 +41,42 @@ const weight = (...kids) => h('div', { class: 'grow col' }, kids);
 
 /** A bordered panel, the app's one container shape, in [accent]'s colour. */
 function panel(accent, ...kids) { return h('div', { class: 'panel', style: { '--a': accent } }, kids); }
-function label(text, color) { return h('div', { class: 'label', style: color ? { color } : null }, text); }
+/** A section's title (SectionLabel, 1.7.7): a short bar of its colour, then the title. */
+function label(text, color) { return h('div', { class: 'label', style: color ? { '--a': color } : null }, text); }
+
+/**
+ * A payment that just went out (Kilowallet 1.7.7's Celebrate): over everything, in that kind's
+ * colour, a disc that pops in, rings and sparks, the title and the amount, with the send chime.
+ * Goes by itself after about 3 s, or on a tap. [kind]: 'onchain' | 'joinblaket' | 'ark'.
+ */
+const CELEBRATE = {
+  onchain: ['✓', '#F7931A', 'Payment sent'],
+  lightning: ['⚡', '#F5B83D', 'Lightning payment sent'],
+  joinblaket: ['🔀', '#34D399', 'CoinJoin sent'],
+  ark: ['⛵', '#E5484D', 'Ark payment sent'],
+};
+function celebrate(kind, line) {
+  const [sym, color, title] = CELEBRATE[kind] || CELEBRATE.onchain;
+  const sparks = [];
+  for (let i = 0; i < 18; i++) sparks.push(h('div', { class: 'spark', style: { '--a': (i * 20 + (i % 3) * 11) + 'deg', '--d': (130 + (i % 4) * 14) + 'px',
+    background: i % 2 ? '#fff' : color, animationDelay: (i % 5) * 0.03 + 's' } }));
+  const el = h('div', { class: 'celebrate', style: { '--cc': color } },
+    h('div', { class: 'stage' }, h('div', { class: 'ring' }), h('div', { class: 'ring r2' }), h('div', { class: 'ring r3' }), sparks,
+      h('div', { class: 'halo' }, h('div', { class: 'disc' }, sym))),
+    h('div', { class: 'ctitle' }, tr(title)), h('div', { class: 'cline' }, street(line || '')));
+  const done = () => { if (!el.isConnected) return; el.classList.add('out'); setTimeout(() => el.remove(), 300); };
+  el.addEventListener('click', done);
+  document.body.append(el);
+  setTimeout(done, 2900);
+  chime('sent');
+}
+
+/** The payment chimes (the app's res/raw sounds), unless turned off in settings (kw.sounds = '0'). */
+function soundsOn() { try { return localStorage.getItem('kw.sounds') !== '0'; } catch { return true; } }
+function chime(which) {
+  if (!soundsOn()) return;
+  try { const a = new Audio(which === 'received' ? 'pay_received.wav' : 'pay_sent.wav'); a.volume = 0.9; a.play().catch(() => {}); } catch {}
+}
 /** An explanatory aside: small and faint. */
 const explain = (text, cls) => t(text, 'bs c-faint pre ' + (cls || ''));
 

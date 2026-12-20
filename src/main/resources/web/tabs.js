@@ -72,11 +72,11 @@ function wtActivity(w, accent) {
     const right = pending ? col('ae', t('in mempool · 0 conf', 'bs c-warn'), isHot() ? row('', tbtn('⚡ speed up', accent, e => { e.stopPropagation(); bumpDialog(tx, tx.net > 0 ? 'cpfp' : 'rbf', accent); }, 'bs'),
       tx.net <= 0 ? tbtn('✕ cancel', COLORS.warn, e => { e.stopPropagation(); bumpDialog(tx, 'cancel', accent); }, 'bs') : null) : null)
       : t(`${tx.confirmations} conf` + (tx.confirmations >= 6 ? '  ✓' : ''), 'bs', { style: { color: tx.confirmations >= 6 ? COLORS.good : COLORS.soft } });
-    const r = row('rowtap', weight(
+    // Each movement its own small card, with ↙ in / ↗ out (Kilowallet 1.7.7).
+    const r = row('rowtap item gap10', h('div', { class: 'dirb ' + (tx.net >= 0 ? 'in' : 'out') }, R(tx.net >= 0 ? '↙' : '↗')), weight(
       t(R(street(movementAmount(tx, true))), 'bm', { style: { color: tx.net >= 0 ? COLORS.good : COLORS.main } }),
       t(street(`(left: ${balAmount(tx.left)})`), 'bs c-soft'),
-      t(R(tx.txid.slice(0, 8) + '…' + tx.txid.slice(-6)), 'bs c-faint')), right).also(() => txDetail(tx, accent));
-    r.style.padding = '3px 0';
+      t(R(tx.txid.slice(0, 8) + '…' + tx.txid.slice(-6)), 'bs c-faint mono')), right).also(() => txDetail(tx, accent));
     return r;
   });
   return [t(`tap a movement for its details: copy the txid or open it on ${site}`, 'bs c-faint'), spacer(4), rows, wtMore(txs.length - shown, accent, 'ACTIVITY')];
@@ -112,12 +112,12 @@ function wtToggle(addr) {
 }
 
 function wtCoinRow(c, accent, inner) {
-  const r = row('rowtap', weight(inner ? t(R(`${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft')
+  const r = row('rowtap item', weight(inner ? t(R(`${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft')
       : [t(R(shortAddress(c.address)), 'bm c-main'), t(R(`${c.path}  ·  ${tr(wtKind(c))}`), 'bs c-faint')],
     c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null),
     col('ae', t(R(street(balAmount(c.value))), 'bm b', { style: { color: accent } }),
       t(wtConfText(c.confirmations), 'bs', { style: { color: c.confirmations === 0 ? COLORS.warn : c.confirmations >= 6 ? COLORS.good : COLORS.soft } }))).also(() => wtCoinDialog(c, accent));
-  r.style.padding = inner ? '6px 0 6px 16px' : '6px 0';
+  if (inner) r.style.marginLeft = '16px';
   return r;
 }
 
@@ -133,12 +133,11 @@ function wtCoins(w, accent) {
     const isOpen = open.has(addr);
     const lo = cs[0].confirmations, hi = cs[cs.length - 1].confirmations;
     const total = cs.reduce((a, c) => a + c.value, 0);
-    const r = row('rowtap', weight(t(R(shortAddress(addr)), 'bm c-main'), t(R(`${cs[0].path}  ·  ${tr(wtKind(cs[0]))}`), 'bs c-faint'),
+    const r = row('rowtap item', weight(t(R(shortAddress(addr)), 'bm c-main'), t(R(`${cs[0].path}  ·  ${tr(wtKind(cs[0]))}`), 'bs c-faint'),
       cs.some(c => c.mixed) ? t('🌀 mixed', 'bs c-good') : null, cs.some(c => c.inRound) ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null,
       t((isOpen ? '▾ ' : '▸ ') + `${cs.length} coins`, 'bs', { style: { color: accent, padding: '2px 0' } })),
       col('ae', t(R(street(balAmount(total))), 'bm b', { style: { color: accent } }),
         t(R(lo === hi ? tr(wtConfText(lo)) : `${lo}–${hi} conf`), 'bs', { style: { color: lo === 0 ? COLORS.warn : lo >= 6 ? COLORS.good : COLORS.soft } }))).also(() => wtToggle(addr));
-    r.style.padding = '6px 0';
     rows.push(r);
     if (isOpen) cs.forEach(c => rows.push(wtCoinRow(c, accent, true)));
   });
@@ -199,12 +198,12 @@ function wtAddresses(w, accent) {
     if (head !== lastHead) { out.push(spacer(4), label(head, COLORS.soft)); lastHead = head; }
     const cs = byAddr.get(a.address) || [];
     const color = a.kind === 'fresh' ? COLORS.good : a.kind === 'funded' ? accent : COLORS.faint;
-    const r = row('rowtap', weight(t(R(shortAddress(a.address)), 'bm', { style: { color: a.kind === 'funded' || a.kind === 'fresh' ? COLORS.main : COLORS.soft } }),
+    const r = row('rowtap item', weight(t(R(shortAddress(a.address)), 'bm', { style: { color: a.kind === 'funded' || a.kind === 'fresh' ? COLORS.main : COLORS.soft } }),
       t(R(`#${a.index} · ` + tr(state(a, true))), 'bs', { style: { color } })),
       t(R(a.kind === 'funded' ? street(balAmount(a.balance)) : '—'), a.kind === 'funded' ? 'bm b' : 'bm c-faint', { style: a.kind === 'funded' ? { color: accent } : null }))
       .also(() => txDetail(null, accent, `${a.path} · ${a.branch === 0 ? 'receive' : 'change'} · ` + state(a, false), { kind: 'address', id: a.address,
         extra: cs.map(c => t(R(street(balAmount(c.value)) + ' · ' + tr(wtConfText(c.confirmations)) + ` · ${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft')) }));
-    r.style.padding = '5px 0';
+
     out.push(r);
     // An address with several coins opens to them (1.7.6), as in COINS.
     if (a.kind === 'funded' && cs.length > 1) {
