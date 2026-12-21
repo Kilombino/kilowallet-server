@@ -93,13 +93,13 @@ function coinjoinScreen(accent) {
       i === 1 && active.length + waiting.length ? h('span', { class: 'count' }, R(String(active.length + waiting.length))) : null))));
   if (C.cjTab === 1) {
     if (!active.length && !waiting.length) parts.push(explain('No rounds going. Join a pool, or open your own, in JOIN.'));
-    waiting.forEach(x => parts.push(perfectCoinCard(x, accent)));
-    active.forEach(p => parts.push(roundCard(p, accent)));
+    // A grid of cards on a wide screen (style.css .cards), one column on a phone.
+    parts.push(h('div', { class: 'cards' }, waiting.map(x => perfectCoinCard(x, accent)), active.map(p => roundCard(p, accent))));
     return parts;
   }
   if (C.cjTab === 2) {
     if (!finished.length) parts.push(explain('Confirmed and cancelled rounds show here, for a week.'));
-    else parts.push(finished.map(p => roundCard(p, accent)),
+    else parts.push(h('div', { class: 'cards' }, finished.map(p => roundCard(p, accent))),
       tbtn('remove all', COLORS.faint, async () => { for (const p of finished) await api('coinjoin/remove', { pool: p.id }).catch(() => {}); await loadCoinjoin(); render(); }, 'bs', { style: { alignSelf: 'flex-start' } }));
     return parts;
   }
@@ -136,7 +136,7 @@ function openPools(mine, accent) {
   const shown = (C.pools || []).filter(p => !ours.has(p.id) && !p.test);
   return [row('', label('Open pools', accent), h('div', { class: 'grow' }), tbtn(C.loading ? 'looking…' : 'refresh', COLORS.soft, () => reloadPools(), 'bs')),
     C.pools !== null && !shown.length ? explain('No open pools right now. Open one and others will be notified.') : null,
-    shown.map(p => panel(accent, row('', weight(
+    h('div', { class: 'cards' }, shown.map(p => panel(accent, row('', weight(
       t(R((p.private ? '🔒 ' : '') + `${poolAmount(p.amount, p.outputs)} sats`), 'tm c-main'),
       t(poolTypeLine(p), 'bs', { style: { color: accent } }),
       t(`${p.peers}/${p.maxPeers} people (min ${p.minPeers}) · ${p.feeRate.toFixed(1)} sat/vB · closes in ${remaining(p.expiresAt)}`, 'bs c-soft'),
@@ -146,7 +146,7 @@ function openPools(mine, accent) {
       C.join = { pool: p, password: '' };
       C.pick = { title: `Join · ${poolAmount(p.amount, p.outputs)} sats${poolKind(p.script)}`, amount: p.amount, rate: p.feeRate, maxInputs: p.maxInputs, script: p.script, outputs: p.outputs || 1 };
       C.chosen = []; render(); window.scrollTo(0, 0);
-    } }))))];
+    } })))))];
 }
 
 function privatePoolPanel(accent) {

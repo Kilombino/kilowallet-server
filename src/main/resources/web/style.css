@@ -262,3 +262,15 @@ video.cam { width: 100%; border-radius: 12px; }
 .wtbar > div { height: 100%; }
 .wtmined { padding: 6px 0; gap: 4px; }
 @media (max-width: 380px) { .wtname { font-size: 10.5px; letter-spacing: 0; } }
+
+/* A list of cards (open pools, rounds): one column on a phone, a grid on a wide screen. */
+.cards { display: flex; flex-direction: column; gap: 14px; }
+.cards:empty { display: none; }
+/* A wide screen (a computer, Umbrel or StartOS in a browser): the page uses the width, and lists of
+   cards go side by side. A phone or a narrow window keeps the phone column. */
+@media (min-width: 900px) {
+  #app { max-width: min(1240px, 100%); }
+  .screen { padding-left: 28px; padding-right: 28px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); align-items: start; }
+  .bottomnav > .bar { max-width: 560px; }
+}
