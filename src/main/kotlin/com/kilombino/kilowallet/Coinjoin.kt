@@ -3,7 +3,7 @@ package com.kilombino.kilowallet
 import com.kilombino.pyblockwatch.coinjoin.CoinjoinTx
 import com.kilombino.pyblockwatch.coinjoin.PoolSession
 import com.kilombino.pyblockwatch.coinjoin.Protocol
-import com.kilombino.pyblockwatch.coinjoin.RelayClient
+import com.kilombino.pyblockwatch.coinjoin.KjRelays
 import com.kilombino.pyblockwatch.crypto.Bip32Priv
 import com.kilombino.pyblockwatch.crypto.Hashes.toHex
 import com.kilombino.pyblockwatch.crypto.ScriptType
@@ -46,6 +46,23 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
         val o = settings(); o.put(k, v)
         val tmp = File(dir, "coinjoin.json.tmp"); tmp.writeText(o.toString()); tmp.renameTo(settingsFile)
     }
+    // ------------------------------------------------------------------ relays (as the app's Settings → Kilojoin relays)
+
+    private val relaysFile = File(dir, "kilojoin-relays.json")
+    init { Protocol.RELAYS = if (relaysFile.exists()) KjRelays.parse(relaysFile.readText()) else null }
+
+    /** The relays in use, in order (the defaults when the user made none). */
+    fun relays(): List<String> = KjRelays.current()
+
+    /** Keeps [list] (at least one relay; the defaults when it equals them) for pools joined or opened from now on. */
+    @Synchronized fun setRelays(list: List<String>) {
+        val clean = list.filter(KjRelays::valid).distinct().take(KjRelays.MAX_LIST)
+        require(clean.isNotEmpty()) { "at least one relay" }
+        if (clean == KjRelays.DEFAULTS) relaysFile.delete()
+        else { val tmp = File(dir, "kilojoin-relays.json.tmp"); tmp.writeText(JSONArray(clean).toString()); tmp.renameTo(relaysFile) }
+        Protocol.RELAYS = clean.takeIf { it != KjRelays.DEFAULTS }
+    }
+
     /** Opt-in, as in the app: until the user turns it on, nothing is asked of the relay. */
     val enabled: Boolean get() = settings().optBoolean("enabled", false)
     val notifyNewPools: Boolean get() = settings().optBoolean("notify_new_pools", true)
@@ -383,7 +400,7 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
 
     fun fetchPools(sinceSeconds: Long = 3 * 86400): List<Protocol.Terms> {
         val found = ConcurrentHashMap<String, Protocol.Terms>()
-        val r = RelayClient(Protocol.RELAY, { _, ev ->
+        val r = com.kilombino.pyblockwatch.coinjoin.RelayPool(Protocol.relays(), { _, ev ->
             Protocol.Terms.parse(ev)?.let { t -> if ((found[t.id]?.createdAt ?: 0) < t.createdAt) found[t.id] = t }
         })
         try {

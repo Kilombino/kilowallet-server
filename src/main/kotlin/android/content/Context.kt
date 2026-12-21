@@ -18,5 +18,7 @@ interface SharedPreferences {
         fun putString(key: String, value: String): Editor
         fun remove(key: String): Editor
         fun commit(): Boolean
+        /** As Android: written in the background (here, at once). */
+        fun apply() { commit() }
     }
 }

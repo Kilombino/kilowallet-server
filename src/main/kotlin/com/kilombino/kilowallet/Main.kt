@@ -43,6 +43,10 @@ fun main() {
         require(com.kilombino.pyblockwatch.coinjoin.Protocol.NETWORK != "blake2b") { "KILOWALLET_JB_DIRECTORY needs a test KILOWALLET_NETWORK" }
         Triple(d.substringBeforeLast(':'), d.substringAfterLast(':').toInt(), env["KILOWALLET_JB_DIRECTORY_ID"] ?: d)
     }
+    // Kilojoin relays by .onion (the community's Kilojoin Relays) through the same Tor proxy; without one they are skipped.
+    socks?.let { sa -> com.kilombino.pyblockwatch.coinjoin.RelayClient.torProxy = {
+        java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress(sa.substringBeforeLast(':'), sa.substringAfterLast(':').toInt()))
+    } }
     val joinblaket = JoinBlaket(dir, rpc, socks, jbDirectory)
     System.err.println(if (socks != null) "JoinBlaket: Tor through $socks" else "JoinBlaket: no Tor proxy (KILOWALLET_TOR_SOCKS unset): PAY THROUGH JOINBLAKET is off")
     val robloLab = env["KILOWALLET_ROBLO_LAB_ZIP"]?.trim()?.ifEmpty { null }?.let { z ->

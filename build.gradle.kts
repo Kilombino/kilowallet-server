@@ -32,6 +32,8 @@ sourceSets {
             include("com/kilombino/pyblockwatch/coinjoin/PoolSession.kt")
             include("com/kilombino/pyblockwatch/coinjoin/Protocol.kt")
             include("com/kilombino/pyblockwatch/coinjoin/RelayClient.kt")
+            include("com/kilombino/pyblockwatch/coinjoin/RelayPool.kt") // several Kilojoin relays as one (1.7.8)
+            include("com/kilombino/pyblockwatch/coinjoin/KjRelays.kt") // the relay list (kept by Coinjoin.kt here)
             include("com/kilombino/pyblockwatch/net/Socks5.kt") // RelayClient's SOCKS5 with isolation (1.7.0)
             include("com/kilombino/pyblockwatch/data/JoinMarket.kt")
             // 🫙 JAM (the app's third wallet): its jar coins and maker earnings, the app's JamLedger as is;

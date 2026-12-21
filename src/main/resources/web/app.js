@@ -1216,6 +1216,53 @@ function bumpDialog(tx, mode, accent) {
   draw();
 }
 
+// ------------------------------------------------------------------ Kilojoin relays (the app's Settings → Kilojoin relays)
+
+// The relays pools and their messages go through, in order: add your own Kilojoin Relay, check each one,
+// move it up, take any out, or go back to the two defaults. Kept by this server, for pools from now on.
+function kjRelaysSection(accent) {
+  const rs = (C.st && C.st.relays) || { relays: [], defaults: [], max: 10 };
+  const list = rs.relays || [];
+  const isDefault = JSON.stringify(list) === JSON.stringify(rs.defaults || []);
+  S.kjChecks = S.kjChecks || {};
+  const save = (body) => api('coinjoin/relays', body).then(r => { C.st.relays = r; render(); }).catch(e => toast(e.message));
+  const check = (u) => {
+    S.kjChecks[u] = { ok: null }; render();
+    api('coinjoin/relays/check', { url: u }).then(r => { S.kjChecks[u] = r; render(); }).catch(e => { S.kjChecks[u] = { ok: false, error: e.message }; render(); });
+  };
+  const move = (i, d) => { const l = list.slice(); const [x] = l.splice(i, 1); l.splice(i + d, 0, x); save({ relays: l }); };
+  const parts = [settingRow('Kilojoin relays', isDefault ? 'The two default relays: Kilowallet\'s and a community Kilojoin Relay by Tor.'
+      : '{0} relays, your own list.'.replace('{0}', list.length),
+    tbtn(S.kjOpen ? 'CLOSE' : 'EDIT', accent, () => { S.kjOpen = !S.kjOpen; render(); }, 'bs'))];
+  if (!S.kjOpen) return h('div', {}, parts);
+  parts.push(explain('Pools and their messages go through every relay of the list, so anyone you can reach on one of them can join your pools. The first is the preferred one. Add your own Kilojoin Relay to help more people find each other. A .onion relay goes through Tor.'), spacer(6));
+  list.forEach((u, i) => {
+    const c = S.kjChecks[u];
+    const status = !c ? '' : c.ok === null ? 'checking…' : c.ok ? 'answers ({0} s)'.replace('{0}', (Math.round(c.seconds * 10) / 10).toString())
+      : 'not reached: {0}'.replace('{0}', c.error || '');
+    parts.push(t(R(u), 'bs c-main mono'),
+      row('gap6', t(status, 'bs grow ' + (!c || c.ok === null ? 'c-faint' : c.ok ? 'c-good' : 'c-warn')),
+        tbtn('CHECK', accent, () => check(u), 'bs'),
+        tbtn('▲', accent, () => move(i, -1), 'bs', { disabled: i === 0 }),
+        tbtn('▼', accent, () => move(i, 1), 'bs', { disabled: i === list.length - 1 }),
+        tbtn('✕', COLORS.bad || '#ff5d5d', () => save({ relays: list.filter(x => x !== u) }), 'bs', { disabled: list.length < 2 })));
+  });
+  if (list.length < (rs.max || 10)) {
+    const f = field({ label: 'wss://… or ….onion', style: { flex: '1 1 0' } });
+    const add = () => {
+      const v = (f.input.value || '').trim(); if (!v) return;
+      api('coinjoin/relays', { relays: list.concat([v]) }).then(r => {
+        const added = (r.relays || []).find(x => !list.includes(x));
+        C.st.relays = r; if (added) check(added); else render();
+      }).catch(e => toast(e.message));
+    };
+    f.input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
+    parts.push(spacer(4), row('gap8', f, tbtn('ADD', accent, add, 'bs')));
+  }
+  if (!isDefault) parts.push(tbtn('BACK TO THE DEFAULT RELAYS', accent, () => save({ reset: true }), 'bs'));
+  return h('div', {}, parts);
+}
+
 // ------------------------------------------------------------------ settings (SettingsPanel)
 
 function settingsPanel(accent) {
@@ -1245,7 +1292,7 @@ function settingsPanel(accent) {
     if (cj.enabled) {
       parts.push(settingRow('Notify open coinjoin pools', 'Looked up every 5 minutes by this server: StartOS notifications, and Telegram or this browser if you set them up (COINJOIN tab). Your own rounds always notify.',
         sw(cs.notify_new_pools !== false, v => api('coinjoin/settings', { notify_new_pools: v }).then(s => { C.st.settings = s; }).catch(e => toast(e.message)))));
-      parts.push(spacer(10), autoSetting(accent));
+      parts.push(spacer(10), autoSetting(accent), spacer(10), kjRelaysSection(accent));
     }
   }
   parts.push(spacer(14), t(hot ? 'Address type for new addresses' : 'Address type (derivation)', 'bm c-main'));

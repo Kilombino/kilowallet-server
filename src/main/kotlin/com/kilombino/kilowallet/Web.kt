@@ -963,6 +963,26 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 reply(ex, 200, coinjoinJson(w))
             }
             "/api/coinjoin/events" -> reply(ex, 200, JSONArray(coinjoin.events.map { eventJson(it) }))
+            // Settings → Kilojoin relays: {relays: [...]} (the whole list, in order) or {reset: true}; GET reads it.
+            "/api/coinjoin/relays" -> {
+                if (post) {
+                    if (b.optBoolean("reset")) coinjoin.setRelays(com.kilombino.pyblockwatch.coinjoin.KjRelays.DEFAULTS)
+                    else {
+                        val a = b.getJSONArray("relays")
+                        require(a.length() in 1..com.kilombino.pyblockwatch.coinjoin.KjRelays.MAX_LIST) { "1 to ${com.kilombino.pyblockwatch.coinjoin.KjRelays.MAX_LIST} relays" }
+                        coinjoin.setRelays((0 until a.length()).map { i ->
+                            com.kilombino.pyblockwatch.coinjoin.KjRelays.normalize(a.getString(i)) ?: throw IllegalArgumentException("Not a relay address: wss://host or a .onion address.")
+                        })
+                    }
+                }
+                reply(ex, 200, relaysJson())
+            }
+            // Connects to one relay and asks it for pools, as the wallet would (through Tor for a .onion).
+            "/api/coinjoin/relays/check" -> {
+                val u = com.kilombino.pyblockwatch.coinjoin.KjRelays.normalize(b.getString("url")) ?: throw IllegalArgumentException("Not a relay address: wss://host or a .onion address.")
+                val c = com.kilombino.pyblockwatch.coinjoin.KjRelays.check(u)
+                reply(ex, 200, JSONObject().put("url", u).put("ok", c.ok == true).put("seconds", c.seconds).put("error", c.error ?: JSONObject.NULL))
+            }
             "/api/coinjoin/settings" -> {
                 if (post) {
                     for (k in listOf("notify_new_pools", "auto_sign")) if (b.has(k)) coinjoin.setSetting(k, b.getBoolean(k))
@@ -1143,8 +1163,11 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         .put("v6", t.v6).also { o -> t.async?.let { o.put("async", it.toJson()) } }
         .put("joinable", walletFor(t.script) != null)
 
+    private fun relaysJson() = JSONObject().put("relays", JSONArray(coinjoin.relays()))
+        .put("defaults", JSONArray(com.kilombino.pyblockwatch.coinjoin.KjRelays.DEFAULTS)).put("max", com.kilombino.pyblockwatch.coinjoin.KjRelays.MAX_LIST)
+
     private fun coinjoinJson(w: NodeWallet): JSONObject {
-        val o = JSONObject().put("enabled", coinjoin.enabled).put("relay", Protocol.RELAY)
+        val o = JSONObject().put("enabled", coinjoin.enabled).put("relay", Protocol.RELAY).put("relays", relaysJson())
             .put("blocker", coinjoinBlocker() ?: JSONObject.NULL).put("settings", cjSettingsJson())
             .put("script", Protocol.scriptName(if (type() == ScriptType.P2TR) ScriptType.P2TR else ScriptType.P2WPKH))
             .put("taproot", walletFor(ScriptType.P2TR) != null).put("segwit", walletFor(ScriptType.P2WPKH) != null)
