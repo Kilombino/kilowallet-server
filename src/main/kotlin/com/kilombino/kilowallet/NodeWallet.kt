@@ -340,8 +340,35 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         val us = utxos()
         fun bal(b: Int) = us.filter { it.branch == b }.groupBy { it.index }.mapValues { (_, l) -> l.sumOf { it.value } }
         val rec = AddressBook.Branch(usedReceive(), bal(0), top(0))
-        val chg = AddressBook.Branch(us.filter { it.branch == 1 }.map { it.index }.toSet(), bal(1), top(1))
+        val chg = AddressBook.Branch(us.filter { it.branch == 1 }.map { it.index }.toSet() + usedChange(), bal(1), top(1))
         return rec to chg
+    }
+
+    /** Change indexes found in an output of a transaction of ours, by txid (a confirmed one never changes). */
+    private val changeOutsCache = java.util.concurrent.ConcurrentHashMap<String, Set<Int>>()
+
+    /**
+     * Change indexes that a transaction of this wallet actually paid to, spent since or not. A change
+     * index handed to a coinjoin seat or a send that never went out is only reserved, not used:
+     * listtransactions leaves change out, so the outputs of the wallet's own transactions are read.
+     */
+    fun usedChange(): Set<Int> {
+        val byScript = (0 until top(1) + GAP).associateBy { script(1, it).toHex() }
+        val r = rpc.call("listtransactions", "*", 1_000_000, 0, true, timeoutMs = 600_000, wallet = name) as JSONArray
+        val ids = LinkedHashSet<String>()
+        for (k in 0 until r.length()) r.getJSONObject(k).let { if (it.optString("category") == "send") ids += it.getString("txid") }
+        ids += sent()
+        val out = HashSet<Int>()
+        for (txid in ids) {
+            changeOutsCache[txid]?.let { out += it; continue }
+            val t = runCatching { rpc.call("gettransaction", txid, true, wallet = name) as JSONObject }.getOrNull() ?: continue
+            val found = runCatching {
+                com.kilombino.pyblockwatch.crypto.TxParse.parse(t.getString("hex")).outputs.mapNotNull { byScript[it.scriptPubKey.toHex()] }.toSet()
+            }.getOrDefault(emptySet())
+            if (t.optInt("confirmations") > 0) changeOutsCache[txid] = found
+            out += found
+        }
+        return out
     }
 
     /** Receive index by scriptPubKey (hex): addresses come back with the node's network prefix. */

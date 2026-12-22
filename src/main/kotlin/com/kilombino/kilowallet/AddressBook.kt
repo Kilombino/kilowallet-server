@@ -27,7 +27,8 @@ object AddressBook {
     /**
      * [accounts]: (taproot?, receive branch, change branch), the wallet's own first. On the receive branch of the account
      * new addresses come from ([newTaproot]) the list goes up to the next one to hand out, so a skipped one shows; the
-     * tail starts there. A change index below the change branch's [Branch.top] was handed to a send of ours: used.
+     * tail starts there. A change index below the change branch's [Branch.top] was only reserved (a send, a coinjoin seat):
+     * it is used when a transaction paid to it ([Branch.used]), as on the receive branch.
      */
     fun slots(accounts: List<Triple<Boolean, Branch, Branch>>, newTaproot: Boolean, gap: Int): List<Slot> {
         val out = ArrayList<Slot>()
@@ -42,7 +43,7 @@ object AddressBook {
                 val bal = br.balance[i] ?: 0
                 val kind = when {
                     bal > 0 -> Kind.FUNDED
-                    i in br.used || b == 1 -> Kind.USED
+                    i in br.used -> Kind.USED
                     else -> Kind.SKIPPED
                 }
                 out += Slot(tr, b, i, kind, bal)

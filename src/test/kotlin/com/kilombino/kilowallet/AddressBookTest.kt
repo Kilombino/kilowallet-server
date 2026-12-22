@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 class AddressBookTest {
     @Test fun derivationOrderUsedBalanceAndTheTail() {
         val rec = Branch(used = setOf(0, 2), balance = mapOf(2 to 5_000L), top = 3)
-        val chg = Branch(used = setOf(1), balance = mapOf(1 to 700L), top = 2)
+        val chg = Branch(used = setOf(0, 1), balance = mapOf(1 to 700L), top = 2)
         val s = AddressBook.slots(listOf(Triple(false, rec, chg)), newTaproot = false, gap = 20)
         val head = s.filter { it.kind != Kind.FRESH }.map { Triple(it.branch, it.index, it.kind) }
         assertEquals(listOf(Triple(0, 0, Kind.USED), Triple(0, 1, Kind.SKIPPED), Triple(0, 2, Kind.FUNDED),
@@ -44,6 +44,18 @@ class AddressBookTest {
         assertEquals(listOf(false, true), s.filter { it.kind != Kind.FRESH }.map { it.taproot })
         assertTrue(s.filter { it.kind == Kind.FRESH }.all { it.taproot })
         assertEquals(1, s.first { it.kind == Kind.FRESH }.index)
+    }
+
+    /** Change indexes reserved by coinjoin seats or sends that never went out are not "used": only those a transaction paid to. */
+    @Test fun reservedChangeIsNotUsed() {
+        val chg = Branch(used = setOf(0), balance = mapOf(0 to 1_000L), top = 66)
+        val s = AddressBook.slots(listOf(Triple(false, Branch(emptySet(), emptyMap(), 0), chg)), false, 20)
+        val change = s.filter { it.branch == 1 }
+        assertEquals(66, change.size)
+        assertEquals(Kind.FUNDED, change[0].kind)
+        assertTrue(change.drop(1).all { it.kind == Kind.SKIPPED })
+        val j = AddressBook.json(s, { "a" }, { "p" })
+        assertEquals(1, j.getInt("used"))
     }
 
     @Test fun emptyWallet() {
