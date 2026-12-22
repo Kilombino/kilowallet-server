@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "com.kilombino.kilowallet"
-version = "0.15.0"
+version = "0.15.1"
 
 kotlin {
     jvmToolchain(17)
