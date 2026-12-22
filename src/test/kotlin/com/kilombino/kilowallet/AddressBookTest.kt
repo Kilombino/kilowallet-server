@@ -48,14 +48,18 @@ class AddressBookTest {
 
     /** Change indexes reserved by coinjoin seats or sends that never went out are not "used": only those a transaction paid to. */
     @Test fun reservedChangeIsNotUsed() {
+        // The reported case: 65 change indexes reserved by rounds, only #0 ever paid (and still funded).
         val chg = Branch(used = setOf(0), balance = mapOf(0 to 1_000L), top = 66)
         val s = AddressBook.slots(listOf(Triple(false, Branch(emptySet(), emptyMap(), 0), chg)), false, 20)
         val change = s.filter { it.branch == 1 }
-        assertEquals(66, change.size)
-        assertEquals(Kind.FUNDED, change[0].kind)
-        assertTrue(change.drop(1).all { it.kind == Kind.SKIPPED })
+        // As the app: the change branch goes up to its last used index only.
+        assertEquals(listOf(Triple(1, 0, Kind.FUNDED)), change.map { Triple(it.branch, it.index, it.kind) })
         val j = AddressBook.json(s, { "a" }, { "p" })
-        assertEquals(1, j.getInt("used"))
+        assertEquals(1, j.getInt("used")); assertEquals(1, j.getInt("funded"))
+        // A reserved index below a used one shows as skipped (not used), as a gap does in the app.
+        val gap = AddressBook.slots(listOf(Triple(false, Branch(emptySet(), emptyMap(), 0), Branch(setOf(0, 3), emptyMap(), 10))), false, 20)
+            .filter { it.branch == 1 }.map { it.kind }
+        assertEquals(listOf(Kind.USED, Kind.SKIPPED, Kind.SKIPPED, Kind.USED), gap)
     }
 
     @Test fun emptyWallet() {

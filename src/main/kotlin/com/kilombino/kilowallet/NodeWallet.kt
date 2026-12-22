@@ -304,6 +304,7 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         }
         ids += sent()
         (rpc.call("listunspent", 0, 9_999_999, JSONArray(), true, wallet = name) as JSONArray).let { u -> for (k in 0 until u.length()) ids += u.getJSONObject(k).getString("txid") }
+        runCatching { bumpPaid(ids) }
         return ids.mapNotNull { txid ->
             txCache[txid]?.let { return@mapNotNull it }
             val t = runCatching { rpc.call("gettransaction", txid, true, wallet = name) as JSONObject }.getOrNull() ?: return@mapNotNull null
@@ -332,6 +333,22 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         }.sortedWith(compareBy({ it.confirmations > 0 }, { if (it.confirmations > 0) it.confirmations.toLong() else -it.time }))
     }
 
+    /** The transactions [bumpPaid] last looked at: it looks again only when they change. */
+    @Volatile private var paidSeen: Set<String>? = null
+
+    /**
+     * Never hand out an address a transaction of the wallet already paid, spent since or not, failed or not: the
+     * counters move past them ([paidByOurs], everything the wallet knows). The address match above only sees
+     * payments from others; this also sees our own outputs (a coinjoin's mixed output, a send to ourselves, change),
+     * which matters after a restore, when the counters start again from what the node's wallet holds.
+     */
+    private fun bumpPaid(latest: Set<String>) {
+        if (latest == paidSeen) return
+        val paid = paidByOurs(listed(), onlyStanding = false)
+        for (b in 0..1) paid.filter { it.first == b }.maxOfOrNull { it.second }?.let { bump(b, it + 1) }
+        paidSeen = latest
+    }
+
     /**
      * The ADDRESSES tab: this account's receive and change branches as the node's wallet knows them (what was
      * used, what each address holds now, the next one to hand out). See [AddressBook].
@@ -339,40 +356,61 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
     fun book(): Pair<AddressBook.Branch, AddressBook.Branch> {
         val us = utxos()
         fun bal(b: Int) = us.filter { it.branch == b }.groupBy { it.index }.mapValues { (_, l) -> l.sumOf { it.value } }
-        val rec = AddressBook.Branch(usedReceive(), bal(0), top(0))
-        val chg = AddressBook.Branch(us.filter { it.branch == 1 }.map { it.index }.toSet() + usedChange(), bal(1), top(1))
+        val entries = listed()
+        val paid = paidByOurs(entries, onlyStanding = true)
+        val rec = AddressBook.Branch(received(entries, true) + paid.filter { it.first == 0 }.map { it.second }, bal(0), top(0))
+        val chg = AddressBook.Branch(us.filter { it.branch == 1 }.map { it.index }.toSet() + paid.filter { it.first == 1 }.map { it.second }, bal(1), top(1))
         return rec to chg
     }
 
-    /** Change indexes found in an output of a transaction of ours, by txid (a confirmed one never changes). */
-    private val changeOutsCache = java.util.concurrent.ConcurrentHashMap<String, Set<Int>>()
+    /** Every movement the node's wallet lists, conflicted and abandoned ones included. */
+    private fun listed(): JSONArray = rpc.call("listtransactions", "*", 1_000_000, 0, true, timeoutMs = 600_000, wallet = name) as JSONArray
+
+    /** branch/index by scriptPubKey (hex), the whole range the node's wallet watches, both branches. */
+    private val pathIndex: Map<String, Pair<Int, Int>> by lazy { HashMap<String, Pair<Int, Int>>().also { m -> for (b in 0..1) for (i in 0..RANGE) m[script(b, i).toHex()] = b to i } }
+    /** What each of the wallet's transactions paid us and spent, once deep enough not to change ([OwnTx]). */
+    private val ownTxCache = java.util.concurrent.ConcurrentHashMap<String, OwnTx>()
+    /** Txids the node's wallet does not know (another's coin in a coinjoin): not asked again. */
+    private val notOurs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /**
-     * Change indexes that a transaction of this wallet actually paid to, spent since or not. A change
-     * index handed to a coinjoin seat or a send that never went out is only reserved, not used:
-     * listtransactions leaves change out, so the outputs of the wallet's own transactions are read.
+     * The addresses (branch to index) an output of one of the wallet's transactions paid, spent since or
+     * not, read from the transactions themselves: listtransactions shows a "receive" only for a payment
+     * from someone else. Every output of ours in a transaction we fund counts as change for the node's
+     * wallet (none of our addresses is in its address book), so a coinjoin's mixed output to our own
+     * receive address, a send to ourselves, or a change output never appear there, and a transaction
+     * paying only ourselves (a consolidation, a CPFP) does not appear at all. So [entries]' transactions,
+     * those this server broadcast and those holding a coin are read, and the wallet's own transactions
+     * they spend are followed back. [onlyStanding]: only transactions that stand (see [paidIndexes]).
      */
-    fun usedChange(): Set<Int> {
-        val byScript = (0 until top(1) + GAP).associateBy { script(1, it).toHex() }
-        val r = rpc.call("listtransactions", "*", 1_000_000, 0, true, timeoutMs = 600_000, wallet = name) as JSONArray
+    fun paidByOurs(entries: JSONArray = listed(), onlyStanding: Boolean = true): Set<Pair<Int, Int>> {
         val ids = LinkedHashSet<String>()
-        for (k in 0 until r.length()) r.getJSONObject(k).let { if (it.optString("category") == "send") ids += it.getString("txid") }
+        for (k in 0 until entries.length()) ids += entries.getJSONObject(k).getString("txid")
         ids += sent()
-        val out = HashSet<Int>()
-        for (txid in ids) {
-            changeOutsCache[txid]?.let { out += it; continue }
-            val t = runCatching { rpc.call("gettransaction", txid, true, wallet = name) as JSONObject }.getOrNull() ?: continue
-            val found = runCatching {
-                com.kilombino.pyblockwatch.crypto.TxParse.parse(t.getString("hex")).outputs.mapNotNull { byScript[it.scriptPubKey.toHex()] }.toSet()
-            }.getOrDefault(emptySet())
-            if (t.optInt("confirmations") > 0) changeOutsCache[txid] = found
-            out += found
+        (rpc.call("listunspent", 0, 9_999_999, JSONArray(), true, wallet = name) as JSONArray).let { u -> for (k in 0 until u.length()) ids += u.getJSONObject(k).getString("txid") }
+        val pending = HashMap<String, Boolean>()
+        return paidIndexes(ids, onlyStanding, { txid -> pending.getOrPut(txid) { inMempool(txid) } }) { txid, listed ->
+            ownTxCache[txid] ?: if (!listed && txid in notOurs) null else {
+                val t = runCatching { rpc.call("gettransaction", txid, true, wallet = name) as JSONObject }.getOrNull()
+                if (t == null) { if (!listed) notOurs += txid; null }
+                else ownTx(t.getString("hex"), t.optInt("confirmations"), pathIndex)?.also { if (it.confirmations >= 6) ownTxCache[txid] = it }
+            }
         }
-        return out
     }
+
+    /** Change indexes a transaction of ours that stands paid (see [paidByOurs]). */
+    fun usedChange(): Set<Int> = paidByOurs().filter { it.first == 1 }.map { it.second }.toSet()
+
+    private fun inMempool(txid: String) = runCatching { rpc.call("getmempoolentry", txid) }.isSuccess
 
     /** Receive index by scriptPubKey (hex): addresses come back with the node's network prefix. */
     private val receiveIndex: Map<String, Int> by lazy { (0..RANGE).associateBy { script(0, it).toHex() } }
+
+    /** Receive indexes [entries] show a payment from someone else to (see [receivedIndexes]). */
+    private fun received(entries: JSONArray, onlyStanding: Boolean): Set<Int> {
+        val pending = HashMap<String, Boolean>()
+        return receivedIndexes(entries, receiveIndex, onlyStanding) { txid -> pending.getOrPut(txid) { inMempool(txid) } }
+    }
 
     /**
      * Receive indexes that ever got anything (spent since or not), as the node's wallet saw them
@@ -380,9 +418,10 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
      */
     fun usedReceive(onlyStanding: Boolean = true): Set<Int> {
         // listreceivedbyaddress only knows the address book; an imported descriptor's addresses
-        // are not in it. Every payment that ever reached one shows in listtransactions.
-        val r = rpc.call("listtransactions", "*", 1_000_000, 0, true, timeoutMs = 600_000, wallet = name) as JSONArray
-        return receivedIndexes(r, receiveIndex, onlyStanding) { txid -> runCatching { rpc.call("getmempoolentry", txid) }.isSuccess }
+        // are not in it. A payment from someone else shows in listtransactions; one from ourselves
+        // (a coinjoin's mixed output, a send to ourselves) only in the transaction itself.
+        val entries = listed()
+        return received(entries, onlyStanding) + paidByOurs(entries, onlyStanding).filter { it.first == 0 }.map { it.second }
     }
 
     /**
@@ -410,6 +449,43 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
         /** Set for a regtest/testnet node (KILOWALLET_NETWORK not "blake2b"): tests only. */
         @Volatile var testnet = false
         const val GAP = 20
+
+        /** What [paidIndexes] keeps of a transaction the node's wallet knows: the txids its inputs spend, the addresses of ours its outputs pay (branch to index), its confirmations (negative: conflicted). */
+        data class OwnTx(val spends: List<String>, val pays: Set<Pair<Int, Int>>, val confirmations: Int)
+
+        /** [hex] read into an [OwnTx] ([paths]: branch/index by scriptPubKey hex); null if it does not parse. */
+        fun ownTx(hex: String, confirmations: Int, paths: Map<String, Pair<Int, Int>>): OwnTx? = runCatching {
+            val p = com.kilombino.pyblockwatch.crypto.TxParse.parse(hex)
+            OwnTx(p.inputs.map { it.txid }.filter { it != COINBASE_PREV }, p.outputs.mapNotNull { paths[it.scriptPubKey.toHex()] }.toSet(), confirmations)
+        }.getOrNull()
+
+        /**
+         * The addresses of ours (branch to index) that the wallet's transactions paid. Starts from [start] (the
+         * wallet's listed transactions and those holding a coin) and follows each one's inputs back to the
+         * wallet's own earlier transactions ([tx]: null for one the wallet does not know; `listed` says whether
+         * the txid was one of [start]), so a transaction paying only ourselves, which listtransactions never
+         * shows, is still read when something of ours spent its output. [onlyStanding]: only a transaction that
+         * stands counts, confirmed or pending and still in the mempool ([inMempool]), as an Electrum wallet sees
+         * it; false counts every one the wallet knows (a failed round's addresses were still shown in public).
+         */
+        fun paidIndexes(start: Collection<String>, onlyStanding: Boolean, inMempool: (String) -> Boolean,
+                        tx: (txid: String, listed: Boolean) -> OwnTx?): Set<Pair<Int, Int>> {
+            val out = HashSet<Pair<Int, Int>>()
+            val listed = start.toHashSet()
+            val seen = HashSet<String>()
+            val queue = ArrayDeque(start.toList())
+            while (queue.isNotEmpty()) {
+                val id = queue.removeFirst()
+                if (!seen.add(id)) continue
+                val t = tx(id, id in listed) ?: continue
+                for (i in t.spends) if (i !in seen) queue += i
+                if (t.pays.isEmpty()) continue
+                val stands = !onlyStanding || t.confirmations > 0 || (t.confirmations == 0 && inMempool(id))
+                if (stands) out += t.pays
+            }
+            return out
+        }
+        private const val COINBASE_PREV = "0000000000000000000000000000000000000000000000000000000000000000"
 
         /**
          * The receive indexes [entries] (listtransactions) show a payment to. The node's wallet also keeps

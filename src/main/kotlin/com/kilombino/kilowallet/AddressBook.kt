@@ -27,18 +27,15 @@ object AddressBook {
     /**
      * [accounts]: (taproot?, receive branch, change branch), the wallet's own first. On the receive branch of the account
      * new addresses come from ([newTaproot]) the list goes up to the next one to hand out, so a skipped one shows; the
-     * tail starts there. A change index below the change branch's [Branch.top] was only reserved (a send, a coinjoin seat):
-     * it is used when a transaction paid to it ([Branch.used]), as on the receive branch.
+     * tail starts there. Every other branch, change included, goes up to its last used index, as in the app: a change
+     * index below the change branch's [Branch.top] that no transaction paid ([Branch.used]) was only reserved (a send,
+     * a coinjoin seat) and is not used.
      */
     fun slots(accounts: List<Triple<Boolean, Branch, Branch>>, newTaproot: Boolean, gap: Int): List<Slot> {
         val out = ArrayList<Slot>()
         for ((tr, rec, chg) in accounts.sortedBy { if (it.first) 1 else 0 }) for ((b, br) in listOf(0 to rec, 1 to chg)) {
             val lastUsed = (br.used + br.balance.filterValues { it > 0 }.keys).maxOrNull()?.plus(1) ?: 0
-            val end = when {
-                b == 0 && tr == newTaproot -> maxOf(lastUsed, br.top)
-                b == 1 -> maxOf(lastUsed, br.top)
-                else -> lastUsed
-            }
+            val end = if (b == 0 && tr == newTaproot) maxOf(lastUsed, br.top) else lastUsed
             for (i in 0 until end) {
                 val bal = br.balance[i] ?: 0
                 val kind = when {
