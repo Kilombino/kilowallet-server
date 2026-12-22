@@ -378,11 +378,11 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
      * Receive indexes that ever got anything (spent since or not), as the node's wallet saw them
      * from its rescan start: what must never be handed out again.
      */
-    fun usedReceive(): Set<Int> {
+    fun usedReceive(onlyStanding: Boolean = true): Set<Int> {
         // listreceivedbyaddress only knows the address book; an imported descriptor's addresses
         // are not in it. Every payment that ever reached one shows in listtransactions.
         val r = rpc.call("listtransactions", "*", 1_000_000, 0, true, timeoutMs = 600_000, wallet = name) as JSONArray
-        return receivedIndexes(r, receiveIndex) { txid -> runCatching { rpc.call("getmempoolentry", txid) }.isSuccess }
+        return receivedIndexes(r, receiveIndex, onlyStanding) { txid -> runCatching { rpc.call("getmempoolentry", txid) }.isSuccess }
     }
 
     /**
@@ -415,16 +415,17 @@ class NodeWallet(private val dir: File, private val rpc: Rpc, accountKey: String
          * The receive indexes [entries] (listtransactions) show a payment to. The node's wallet also keeps
          * transactions that never made it: conflicted ones (negative confirmations: a coinjoin round another
          * member double-spent, a payment replaced by RBF), abandoned ones, and pending ones the mempool
-         * dropped. None of them paid the address, and an Electrum wallet never sees them: not used.
+         * dropped. None of them paid the address, and an Electrum wallet never sees them: not used, for the
+         * list. [onlyStanding] false keeps them: an address a broadcast transaction showed is never handed out again.
          */
-        fun receivedIndexes(entries: JSONArray, receiveIndex: Map<String, Int>, inMempool: (String) -> Boolean): Set<Int> {
+        fun receivedIndexes(entries: JSONArray, receiveIndex: Map<String, Int>, onlyStanding: Boolean = true, inMempool: (String) -> Boolean): Set<Int> {
             val pending = HashMap<String, Boolean>()
             return (0 until entries.length()).mapNotNull { k ->
                 val e = entries.getJSONObject(k)
                 if (e.optString("category") !in setOf("receive", "generate", "immature")) return@mapNotNull null
                 val conf = e.optInt("confirmations", 0)
-                if (conf < 0 || e.optBoolean("abandoned")) return@mapNotNull null
-                if (conf == 0 && !pending.getOrPut(e.optString("txid")) { inMempool(e.optString("txid")) }) return@mapNotNull null
+                if (onlyStanding && (conf < 0 || e.optBoolean("abandoned"))) return@mapNotNull null
+                if (onlyStanding && conf == 0 && !pending.getOrPut(e.optString("txid")) { inMempool(e.optString("txid")) }) return@mapNotNull null
                 val a = e.optString("address")
                 val sw = com.kilombino.pyblockwatch.crypto.Bech32.decodeSegwit(a.substring(0, a.lastIndexOf('1').coerceAtLeast(0)), a) ?: return@mapNotNull null
                 val op = if (sw.witnessVersion == 0) 0x00 else 0x50 + sw.witnessVersion

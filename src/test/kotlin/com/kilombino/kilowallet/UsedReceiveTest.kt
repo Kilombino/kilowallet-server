@@ -27,5 +27,7 @@ class UsedReceiveTest {
         ))
         val used = NodeWallet.receivedIndexes(entries, index) { it == "inpool" }
         assertEquals(setOf(0, 2), used)
+        // To hand addresses out, anything a broadcast transaction showed stays used.
+        assertEquals(setOf(0, 1, 2, 3, 4), NodeWallet.receivedIndexes(entries, index, onlyStanding = false) { it == "inpool" })
     }
 }

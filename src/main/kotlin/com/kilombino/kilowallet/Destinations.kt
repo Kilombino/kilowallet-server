@@ -125,7 +125,8 @@ class Destinations(private val dir: File, private val rpc: Rpc) {
     private fun indexes(d: Dest, n: Int, held: Set<String>): List<Int> {
         val w = wallet(d)
         require(!scanning(d)) { "The node is still looking through the chain for ${d.label}: try again in a while." }
-        val used = w.usedReceive()
+        // A round that failed after broadcasting still showed its addresses: not handed out again.
+        val used = w.usedReceive(onlyStanding = false)
         return pickUnusedIndexes(n, used.maxOrNull() ?: -1, held) { i -> w.script(0, i) }
     }
 
