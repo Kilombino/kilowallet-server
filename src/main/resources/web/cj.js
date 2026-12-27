@@ -197,8 +197,7 @@ function roundCard(p, accent) {
     OPEN: `Waiting for people · ${p.people}/${p.maxPeers} people · min. ${p.minPeers}`,
     VOTING: needsMe(p) ? `Closing vote · your answer, by ${hhmm(p.voteDeadline)}` : `Closing vote · ${p.people} people`,
     CLOSING: `Closing · ${p.people} people · collecting outputs`,
-    SIGNING: p.holdOver ? (p.freed ? (p.coins > 1 ? 'Signed · the round stopped · you freed your coins' : 'Signed · the round stopped · you freed your coin')
-        : (p.coins > 1 ? 'Signed · the round stopped · your coins are held' : 'Signed · the round stopped · your coin is held'))
+    SIGNING: p.holdOver ? heldStatus(p)
       : p.signed && p.v6 && (p.reserved || p.reason) ? 'Signed · coins held until the round resolves' : p.signed ? 'Signed · waiting for the others' : needsMe(p) ? 'Ready to sign' : 'Signing',
     BROADCAST: (p.reason || '').startsWith('not sent yet') ? 'Signed · not sent yet, it goes again'
       : p.confs > 0 ? `Sent · confirmed ${p.confs}/${p.depth || 6}` : 'Sent · waiting for a block', CONFIRMED: 'Confirmed', ABORTED: 'Cancelled', REJECTED: 'Refused',
@@ -231,31 +230,76 @@ function roundCard(p, accent) {
   return panel(color, head, [p.holdOver ? heldRound(p) : null, open ? [spacer(8), myPool(p, accent, color)] : null]);
 }
 
+/** A held round's line under its amount (heldStatus): held, freed, or releasing with its spend's depth. */
+function heldStatus(p) {
+  const many = p.coins > 1, depth = p.depth || 6;
+  if (p.releasing) return (many ? 'Signed · releasing your coins · ' : 'Signed · releasing your coin · ') + `${Math.max(0, p.conflictConfs)}/${depth}`;
+  if (p.freed) return many ? 'Signed · the round stopped · you freed your coins' : 'Signed · the round stopped · you freed your coin';
+  return many ? 'Signed · the round stopped · your coins are held' : 'Signed · the round stopped · your coin is held';
+}
+
+/** "HH:MM", or the day too when it is not today (the app's heldTime). */
+function heldTime(at) {
+  const d = new Date(at * 1000), p2 = n => String(n).padStart(2, '0');
+  const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  return d.toDateString() === new Date().toDateString() ? hm : `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${hm}`;
+}
+
+/** RELEASE MY COIN's question (ReleaseDialog), whole sentences as the app's. */
+const RELEASE_EXPLAINED = "Your coin goes to a new address of your own, in a transaction of its own: you pick the fee on the next screen and review it before anything is signed, and it can be sped up later. That spends the coin the round signed, so the round's transaction can never go out. Nobody else's coins are touched; theirs are freed too once yours is 6 blocks deep. If the last signatures still arrive before your transaction confirms, either one may go out, never both: you lose nothing.";
+const RELEASE_MANY_EXPLAINED = "Your coins go to a new address of your own, in a transaction of their own: you pick the fee on the next screen and review it before anything is signed, and it can be sped up later. That spends the coins the round signed, so the round's transaction can never go out. Nobody else's coins are touched; theirs are freed too once yours is 6 blocks deep. If the last signatures still arrive before your transaction confirms, either one may go out, never both: you lose nothing.";
+const RELEASE_PAY_EXPLAINED = "Your coin goes to a new address of your own, in a transaction of its own: you pick the fee on the next screen and review it before anything is signed. That spends the coin the round signed, so the payment through this pool can never go out: pay it again another way if you still want to. Nobody else's coins are touched. If the last signatures still arrive before your transaction confirms, either one may go out, never both.";
+
 /**
- * Kilojoin v6: a round we signed that can no longer finish on time (HeldRound): what happened, how many signatures
- * came in, that the coins are safe but held, and FREE MY COIN, which only drops the hold here after asking.
+ * Kilojoin v6: a round we signed that can no longer finish on time (HeldRound, Kilowallet 1.8.0): what happened, how
+ * many signatures came in, that the coins are safe but held. An hour after the time to sign, RELEASE MY COIN takes
+ * them back: after asking, SEND opens with them ticked, all of them to a new address of this wallet of the pool's
+ * type, with the fee the user picks (replaceable). That spend makes the round impossible; it ends once the spend is
+ * 6 deep, "releasing N/6" meanwhile. The other members' coins are never touched.
  */
 function heldRound(p) {
-  const many = p.coins > 1;
+  const many = p.coins > 1, depth = p.depth || 6;
   const kids = [t(p.calledOff ? `The round was called off after you signed: ${p.reason}.` : 'The time to sign ended before every signature arrived.', 'bs c-soft')];
   if (p.planCoins) kids.push(t(`Signatures arrived for ${p.sigs} of ${p.planCoins} coins in the round.`, 'bs c-soft'));
+  if (p.releasing) {
+    const n = Math.max(0, p.conflictConfs);
+    kids.push(t(many ? `Releasing your coins: the transaction that moves them back to your wallet has ${n} of ${depth} confirmations. At ${depth} the round can never go out, and it ends.`
+      : `Releasing your coin: the transaction that moves it back to your wallet has ${n} of ${depth} confirmations. At ${depth} the round can never go out, and it ends.`, 'bs c-good'));
+    return col('', kids);
+  }
   kids.push(t(p.freed ? (many ? "You freed your coins: they are in your wallet and you can spend them. If the round's transaction still goes out, it shows here."
       : "You freed your coin: it is in your wallet and you can spend it. If the round's transaction still goes out, it shows here.")
-    : many ? "Your coins are safe in your wallet, but held: the round's transaction can still go out if the missing signatures arrive. They are free once it confirms, or once a coin of the round is spent elsewhere. To use them now, free them."
-      : "Your coin is safe in your wallet, but held: the round's transaction can still go out if the missing signatures arrive. It is free once it confirms, or once a coin of the round is spent elsewhere. To use it now, free it.",
+    : many ? "Your coins are safe in your wallet, but held: the round's transaction can still go out if the missing signatures arrive. They are free once it confirms, or once a coin of the round is spent elsewhere."
+      : "Your coin is safe in your wallet, but held: the round's transaction can still go out if the missing signatures arrive. It is free once it confirms, or once a coin of the round is spent elsewhere.",
     p.freed ? 'bs c-good' : 'bs c-warn'));
-  if (!p.freed) {
-    const label = many ? 'FREE MY COINS' : 'FREE MY COIN';
-    kids.push(spacer(6), btn(label, { kind: 'soft', full: true, color: COLORS.warn, onclick: () => {
-      const d = dialog({ title: many ? 'Free your coins?' : 'Free your coin?', body: [t(p.pay
-        ? "Nothing is sent: the coin just stops being held, and you can spend it. But if the missing signature turns up later and the round's transaction goes out, the payment is made then: don't pay it again another way meanwhile."
-        : "Nothing is sent: the coin just stops being held, and you can spend it. The round's transaction only pays to your own addresses, so if it still goes out later you lose nothing; a payment you make with this coin meanwhile would then fail.", 'bs')],
-      buttons: [tbtn('KEEP IT HELD', COLORS.soft, () => d.close()), tbtn(label, COLORS.warn, async () => {
-        d.close(); await cjAct('coinjoin/release', { pool: p.id }); toast(many ? 'Your coins are free to spend.' : 'Your coin is free to spend.');
-      })] });
-    } }));
+  if (!p.freed && Date.now() / 1000 < p.releasableFrom) {
+    kids.push(t(many ? `You can release them yourself from ${heldTime(p.releasableFrom)}: an hour after the time to sign, in case the last signatures are on their way.`
+      : `You can release it yourself from ${heldTime(p.releasableFrom)}: an hour after the time to sign, in case the last signatures are on their way.`, 'bs c-faint'));
+    return col('', kids);
   }
+  const label = p.freed ? (many ? 'MOVE MY COINS TO A NEW ADDRESS' : 'MOVE MY COIN TO A NEW ADDRESS') : many ? 'RELEASE MY COINS' : 'RELEASE MY COIN';
+  kids.push(spacer(6), btn(label, { kind: 'soft', full: true, color: COLORS.warn, onclick: () => {
+    const d = dialog({ title: many ? 'Release your coins?' : 'Release your coin?',
+      body: [t(p.pay ? RELEASE_PAY_EXPLAINED : many ? RELEASE_MANY_EXPLAINED : RELEASE_EXPLAINED, 'bs')],
+      buttons: [tbtn('KEEP IT HELD', COLORS.soft, () => d.close()), tbtn('CONTINUE TO SEND', COLORS.warn, () => { d.close(); releaseToSend(p); })] });
+  } }));
   return col('', kids);
+}
+
+/**
+ * RELEASE MY COIN's second step: the round is freed here (past its hour) and SEND opens on the hot wallet with its
+ * coins ticked, all of them (MAX, following the fee) to a new address of this wallet of the pool's type.
+ */
+async function releaseToSend(p) {
+  let r;
+  try { r = await api('coinjoin/release', { pool: p.id, move: true }); } catch (e) { if (e.message !== 'locked') toast(e.message); return; }
+  await loadCoinjoin().catch(() => {});
+  C.create = null; C.pick = null; C.chosen = [];
+  S.form = { to: r.address, amount: '', rate: '', max: true, coinControl: true, coins: new Set(r.coins), extra: [], release: p.id, sweep: true };
+  if (S.view !== 'hot') S.view = 'hot';
+  S.tab = 'btc'; S.sheet = 'send'; S.draft = null; S.sent = null; S.psbt = null;
+  await loadWallet().catch(() => {});
+  render(); window.scrollTo(0, 0);
 }
 
 async function cjAct(path, body) {

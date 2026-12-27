@@ -477,6 +477,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                 val sec = recheck(b)
                 val signed = Spend.sign(sec, d)
                 val txid = w.broadcast(signed.rawHex).also { w.noteSent(it) }
+                // A coin of a freed Kilojoin round went (released, or paid with): that round shows "releasing" until 6 deep.
+                coinjoin.noteSpent(d.inputs.map { it.outpoint }, txid)
                 // The perfect coin of a pool: its key goes with it, so the pool goes on by itself.
                 runCatching { coinjoin.exactSigned(d.toAddress, d.amount, sec) }
                 afterSent(sl, w, d)
@@ -1110,10 +1112,21 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             "/api/coinjoin/vote" -> { coinjoin.session(b.getString("pool")).vote(b.getBoolean("accept")); reply(ex, 200, ok()) }
             "/api/coinjoin/sign" -> { coinjoin.sign(recheck(b), b.getString("pool")); reply(ex, 200, ok()) }
             "/api/coinjoin/leave" -> { coinjoin.session(b.getString("pool")).leave(); reply(ex, 200, ok()) }
-            // FREE MY COIN: a v6 round over in time stops holding our coins here; nothing is sent (PoolSession.release).
+            // RELEASE MY COIN (the app's 1.8.0): an hour after the time to sign of a v6 round signed but stuck, its coins
+            // stop being held here (PoolSession.release, which keeps that hour); with "move", also a new address of this
+            // wallet of the pool's type, for SEND to move them there in a transaction of their own (all of them, RBF).
             "/api/coinjoin/release" -> {
-                require(coinjoin.session(b.getString("pool")).release()) { "This round can't be freed now: it can still finish in time." }
-                reply(ex, 200, ok())
+                val id = b.getString("pool")
+                val st = coinjoin.session(id).state
+                require(st.freedAt > 0 || coinjoin.release(id)) { "That round can't be released yet." }
+                val o = ok().put("coins", JSONArray(st.seat.coins.map { it.outpoint }))
+                if (b.optBoolean("move")) {
+                    val rw = walletFor(st.terms.script) ?: error("This wallet has no addresses of this pool's type.")
+                    // One address per round, kept while the server runs: asking again does not skip another one.
+                    val a = releaseTo.getOrPut(id) { Spend.addressOf(rw.reserveReceive().second) }
+                    o.put("address", a)
+                }
+                reply(ex, 200, o)
             }
             "/api/coinjoin/remove" -> { coinjoin.remove(b.getString("pool")); reply(ex, 200, ok()) }
             // The perfect coin for a pool: a payment to a fresh address of this wallet nobody has seen.
@@ -1214,6 +1227,10 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             .put("reserved", coinjoin.sessionOrNull(st.poolId)?.reserved == true)
             // Signed and over in time (called off, or the time to sign is over): held until freed by hand ([PoolSession.release]).
             .put("holdOver", coinjoin.sessionOrNull(st.poolId)?.holdOver == true).put("freed", st.freedAt > 0)
+            // RELEASE MY COIN (1.8.0): from when, whether now, and "releasing N/6" once a spend of its coins is seen.
+            .put("releasableFrom", st.releasableFrom).put("releasable", st.releasable(System.currentTimeMillis() / 1000))
+            .put("releasing", st.releasing).put("conflictConfs", st.conflictConfs)
+            .put("outpoints", JSONArray(st.seat.coins.map { it.outpoint }))
             .put("calledOff", st.calledOff).put("depth", PoolSession.DEPTH)
             .put("sending", st.terms.v6 && !st.postedSig && coinjoin.sessionOrNull(st.poolId)?.signed == true)
             // A payment through the pool: what it pays, and to whom (only on this server, never announced).
@@ -1251,6 +1268,9 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
     }
 
     /** After a send went out: its change address is used, and a cancelled payment's perfect coins will never come. */
+    /** RELEASE MY COIN: the new address each released round's coins go to (one per round). */
+    private val releaseTo = ConcurrentHashMap<String, String>()
+
     private fun afterSent(sl: Slot, w: NodeWallet, d: Spend.Draft) {
         d.changeIndex?.let { (sl.walletFor(d.changeType) ?: w).freshChange() }
         if (d.cancels) runCatching { coinjoin.dropExact(d.cancelled) }
@@ -1497,7 +1517,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         runCatching { j.alerts(v.bondStates, now) { t, x -> coinjoin.emit(t, x, null) } }
         fun coin(c: com.kilombino.pyblockwatch.data.JamLedger.Coin) = JSONObject().put("txid", c.txid).put("vout", c.vout).put("value", c.value)
             .put("address", c.address).put("path", c.path).put("jar", c.jar ?: JSONObject.NULL).put("chainIndex", c.chainIndex)
-            .put("confirmations", c.confirmations).put("pending", c.pending).put("bond", c.bond)
+            .put("confirmations", c.confirmations).put("pending", c.pending).put("bond", c.bond).put("coinbase", c.coinbase)
         val jars = JSONArray()
         for (jar in 0..4) {
             val cs = v.coins.filter { it.jar == jar && !it.bond }
@@ -1533,6 +1553,22 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                     .put("fee", m.fee?.takeIf { f -> m.net < 0 && f <= -m.net } ?: JSONObject.NULL)
             }))
             .put("unlockWarningDays", com.kilombino.pyblockwatch.data.JoinMarket.UNLOCK_WARNING_S / 86_400)
+        // The tabs of 1.8.0 (ACTIVITY · COINS · MINED · ADDRESSES, per jar or all): every coin, every address looked at,
+        // and the mined rewards still maturing (each with its jar), as the hot wallet's.
+        o.put("coins", JSONArray(v.coins.map { coin(it) }))
+        o.put("addresses", JSONArray(v.rows.map { r ->
+            JSONObject().put("address", r.address).put("path", r.path).put("jar", r.jar ?: JSONObject.NULL).put("chainIndex", r.chainIndex)
+                .put("index", r.index).put("used", r.isUsed).put("total", r.total)
+        }))
+        if (v.maturing.isNotEmpty()) runCatching {
+            val tipHash = rpc.call("getbestblockhash") as String
+            val m = Maturity.json(v.maturing.sumOf { it.coin.value }, v.maturing.map { it.coin }, v.height, Maturity.pace(rpc, tipHash, v.height))
+            val by = v.maturing.associateBy { it.coin.txid to it.coin.vout }
+            val cs = m.getJSONArray("coins")
+            for (k in 0 until cs.length()) cs.getJSONObject(k).let { c -> by[c.getString("txid") to c.getInt("vout")]?.let { x ->
+                c.put("address", x.address).put("path", x.path).put("jar", x.jar ?: JSONObject.NULL) } }
+            o.put("maturing", m)
+        }
         return o
     }
 
@@ -1582,6 +1618,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
         val utxos = sl.wallets().flatMap { it.utxos() }.sortedByDescending { it.value }
         val (ri, ra) = w.receive()
         val locked = coinjoin.lockedOutpoints(); val mixed = coinjoin.mixedScripts()
+        // Coins a signed Kilojoin round holds past its time: listed apart in coin control (1.8.0).
+        val held = if (sl.isHot) coinjoin.heldOutpoints() else emptyMap()
         o.put("confirmed", conf).put("pending", pending).put("immature", immature).put("transactions", txArr)
             .apply { maturing?.let { put("maturing", it) } }
             .put("coins", JSONArray(utxos.map { u ->
@@ -1590,7 +1628,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
                     .put("type", if (u.type == ScriptType.P2TR) "p2tr" else "p2wpkh")
                     // Its derivation path, as the app lists addresses ("m/84'/0'/0'/0/3").
                     .put("path", "m/${purposeOf(sl.walletOf(u).type)}'/0'/0'/${u.branch}/${u.index}")
-                    .put("mixed", isMixed(sl, u, mixed)).put("inRound", u.outpoint in locked)
+                    .put("mixed", isMixed(sl, u, mixed)).put("inRound", u.outpoint in locked && u.outpoint !in held)
+                    .also { c -> held[u.outpoint]?.let { x -> c.put("held", JSONObject().put("pool", x.poolId).put("from", x.releasableFrom).put("pay", x.pay)) } }
             }))
             .put("receive", JSONObject().put("index", ri).put("address", ra).put("path", "${ri}"))
             .put("taproot", sl.walletTr != null)

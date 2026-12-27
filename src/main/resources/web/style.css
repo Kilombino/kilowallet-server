@@ -243,6 +243,7 @@ video.cam { width: 100%; border-radius: 12px; }
 
 /* 🫙 JM: the read-only banner (JamScreen). */
 .jamro { border-radius: 10px; padding: 10px; background: rgba(46, 196, 182, .14); align-items: center; }
+.warnbox { border-radius: 10px; padding: 10px; background: rgba(255, 197, 61, .14); align-items: center; }
 
 /* ACTIVITY · COINS · MINED · ADDRESSES (Kilowallet 1.7.5): names in the label font, the chosen one underlined in the
    accent, the count in a bold badge under the name; each tab a quarter of the row at least, the row scrolls sideways
@@ -274,3 +275,11 @@ video.cam { width: 100%; border-radius: 12px; }
   .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); align-items: start; }
   .bottomnav > .bar { max-width: 560px; }
 }
+/* 🫙 JM's jar picker and 5 JARS (Kilowallet 1.8.0) */
+.jarpick { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.jarpick::-webkit-scrollbar { display: none; }
+.jarpill { flex: none; border-radius: 999px; padding: 6px 12px; font: 700 12px/1.3 var(--sans); cursor: pointer;
+  color: var(--a); background: color-mix(in srgb, var(--a) 12%, transparent); }
+.jarpill.on { background: var(--a); color: var(--ink, #0b0b0f); }
+.jarrow { border-radius: 8px; padding: 7px 6px; }
+.jarrow.on { background: color-mix(in srgb, var(--a) 12%, transparent); }

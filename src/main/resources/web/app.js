@@ -822,6 +822,8 @@ function receiveSheet(accent) {
     spacer(8),
     col('ac', qrBox, spacer(10), t(R(cur.address), 'bm c-main brk center tap', { onclick: () => copyText(cur.address).then(ok => ok && toast('COPIED ✓')) }), spacer(4),
       t(`unused · m/${purpose}'/0'/0'/0/${cur.index}`, 'bs c-faint center')),
+    // Which chain this address takes (Kilowallet 1.8.0): coins from the other chain stay on that chain.
+    spacer(8), warnBox(RECEIVE_ONLY_BTC),
     spacer(8),
     row('gap8', ask, fiatField(ask, v => { S.recvAmt = v; redraw(); }, { flex: '1 1 0' })),
     spacer(10), row('gap8', copyBtn), spacer(8),
@@ -872,9 +874,18 @@ function sendForm(accent) {
   const paste = tbtn('PASTE', accent, async () => { try { f.to = cleanDest(await navigator.clipboard.readText()); to.input.value = f.to; nameBox.replaceChildren(contactName(f.to, accent) || ''); upd(); } catch { toast('Paste it into the box.'); } }, 'bs');
   const cam = hasCamera() ? tbtn(R('📷'), accent, () => scanQr(v => { f.to = cleanDest(v); to.input.value = f.to; upd(); }), 'tm') : null;
   nameBox.append(contactName(f.to, accent) || '');
-  const amount = field({ label: 'amount (sats)', mode: 'numeric', value: f.amount, style: { flex: '2 1 0' }, oninput: (v, el) => { el.value = v.replace(/\D/g, ''); f.amount = el.value; f.max = false; upd(); } });
-  const rate = field({ label: 'sat/vB', mode: 'decimal', value: f.rate, style: { flex: '1 1 0' }, oninput: (v, el) => { el.value = v.replace(',', '.').replace(/[^\d.]/g, ''); f.rate = el.value; jbCheck(f, jbBox, accent); } });
-  if (!f.rate) api('fee').then(r => { if (!f.rate) { f.rate = String(Math.max(1, Math.round((r.suggested || 2) * 10) / 10)); rate.input.value = f.rate; } }).catch(() => {});
+  const amount = field({ label: 'amount (sats)', mode: 'numeric', value: f.amount, style: { flex: '2 1 0' }, oninput: (v, el) => { el.value = v.replace(/\D/g, ''); f.amount = el.value; f.max = false; f.sweep = false; upd(); } });
+  const rate = field({ label: 'sat/vB', mode: 'decimal', value: f.rate, style: { flex: '1 1 0' }, oninput: (v, el) => { el.value = v.replace(',', '.').replace(/[^\d.]/g, ''); f.rate = el.value; if (!f.release) jbCheck(f, jbBox, accent); sweepSoon(); } });
+  // RELEASE MY COIN (1.8.0): all of the ticked coins go, the amount following the fee rate (MAX, again on each change).
+  const sweepSoon = () => {
+    if (!f.sweep || !f.coins.size || !f.to.trim()) return;
+    clearTimeout(sweepSoon.t);
+    sweepSoon.t = setTimeout(() => api('send/prepare', { to: f.to.trim(), max: true, rate: Number(f.rate || 2), coins: [...f.coins] })
+      .then(d => { if (!f.sweep) return; f.amount = String(d.amount); f.max = true; amount.input.value = f.amount; upd(); })
+      .catch(e => toast(e.message)), 300);
+  };
+  if (!f.rate) api('fee').then(r => { if (!f.rate) { f.rate = String(Math.max(1, Math.round((r.suggested || 2) * 10) / 10)); rate.input.value = f.rate; } sweepSoon(); }).catch(() => sweepSoon());
+  else sweepSoon();
   const maxBtn = f.extra.length ? null : tbtn('MAX', accent, async () => {
     if (!f.to.trim()) return toast('Type where to send.');
     try {
@@ -898,9 +909,10 @@ function sendForm(accent) {
   const coinBox = h('div', { class: 'col' });
   const drawCoins = () => {
     if (!f.coinControl) return coinBox.replaceChildren();
-    const coins = S.w.coins || [];
+    const all = S.w.coins || [];
+    const coins = all.filter(c => !c.held), held = all.filter(c => c.held);
     const kids = [];
-    if (!coins.length) kids.push(t('No spendable coins on this chain.', 'bs c-faint'));
+    if (!coins.length && !held.length) kids.push(t('No spendable coins on this chain.', 'bs c-faint'));
     coins.forEach(c => {
       const sel = f.coins.has(c.outpoint);
       kids.push(row('rowtap', h('span', { style: { width: '26px', flex: 'none', color: sel ? accent : COLORS.faint } }, R(sel ? '☑' : '☐')),
@@ -910,6 +922,30 @@ function sendForm(accent) {
       ).also(() => { sel ? f.coins.delete(c.outpoint) : f.coins.add(c.outpoint); drawCoins(); upd(); }));
       kids[kids.length - 1].style.padding = '4px 0';
     });
+    // Coins a signed Kilojoin round still holds (HeldCoinsList): never picked on their own, but there to take back.
+    if (held.length) {
+      const now = Date.now() / 1000;
+      kids.push(spacer(6), t('Held by a Kilojoin round', 'lM c-warn'));
+      held.forEach(c => {
+        const ready = now >= c.held.from;
+        const r = row(ready ? 'rowtap' : '', h('span', { style: { width: '26px', flex: 'none', color: COLORS.warn } }, R('⛓')),
+          weight(t(R(balAmount(c.value)), 'bm', { style: { color: ready ? COLORS.main : COLORS.faint } }),
+            t(R(`${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-faint'),
+            t(ready ? 'held by a round you signed whose time is over: tap to free it and use it'
+              : `held by a round you signed: it can be released from ${heldTime(c.held.from)}`, 'bs c-warn')));
+        r.style.padding = '4px 0';
+        if (ready) r.also(() => {
+          const d = dialog({ title: 'Use a coin held by a Kilojoin round?', body: [t(c.held.pay ? HELD_COIN_PAY_WARNING : HELD_COIN_WARNING, 'bs')],
+            buttons: [tbtn('KEEP IT HELD', COLORS.soft, () => d.close()), tbtn('FREE IT AND USE IT', COLORS.warn, async () => {
+              d.close();
+              try { await api('coinjoin/release', { pool: c.held.pool }); } catch (e) { return toast(e.message); }
+              await loadWallet().catch(() => {}); loadCoinjoin().catch(() => {});
+              f.coins.add(c.outpoint); render();
+            })] });
+        });
+        kids.push(r);
+      });
+    }
     if (f.coins.size) {
       kids.push(t(`selected: ${balAmount(coins.filter(c => f.coins.has(c.outpoint)).reduce((a, c) => a + c.value, 0))}`, 'bs', { style: { color: accent } }));
       const byTx = {}; coins.filter(c => f.coins.has(c.outpoint) && c.mixed).forEach(c => { const tx = c.outpoint.split(':')[0]; byTx[tx] = (byTx[tx] || 0) + 1; });
@@ -924,14 +960,17 @@ function sendForm(accent) {
   const review = btn('REVIEW', { full: true, cls: 'tm', onclick: () => api('send/prepare', {
     to: f.to.trim(), amount: Number(f.amount || 0), max: f.max, rate: Number(f.rate || 2), coins: f.coinControl ? [...f.coins] : [],
     extra: f.extra.map(x => ({ to: x.to.trim(), amount: Number(x.amount || 0) })) })
-    .then(d => { S.draft = d; render(); }).catch(e => { S.sendError = e.message; render(); }) });
+    .then(d => { d.release = f.release || null; S.draft = d; render(); }).catch(e => { S.sendError = e.message; render(); }) });
   const upd = () => {
     review.disabled = !(f.to.trim() && Number(f.amount) > 0 && f.extra.every(x => x.to.trim() && Number(x.amount) > 0) && (!f.coinControl || f.coins.size));
+    // A release only moves the round's coins home: no pool or JoinBlaket offer for it.
+    if (f.release) { payBox.replaceChildren(); jbBox.replaceChildren(); return; }
     payCheck(f, payBox, accent);
     jbCheck(f, jbBox, accent);
   };
   upd();
   return [failed ? [failed, spacer(6)] : null,
+    f.release ? [t("Releasing a coin held by a Kilojoin round: this sends it to a new address of your own. The round's transaction can then never go out; it ends here once this one is 6 blocks deep.", 'bs c-warn'), spacer(8)] : null,
     row('', to, paste, cam), nameBox,
     row('', t('address', 'bs c-faint grow'), contactsButton(accent, v => { f.to = v; to.input.value = v; nameBox.replaceChildren(contactName(v, accent) || ''); upd(); })),
     spacer(8), row('gap8', amount, rate),
@@ -1032,7 +1071,7 @@ function reviewView(d, accent) {
       let pw; try { pw = await askPassword(d.cancels ? 'Cancel payment' : d.replaces || d.cpfpParent ? 'Speed up payment' : 'Confirm payment', d.cancels ? 'Unlock to sign the cancellation' : d.replaces || d.cpfpParent ? 'Unlock to sign the speed-up' : 'Unlock to sign and send'); } catch { return; }
       sign.disabled = true;
       api('send/confirm', { draft: d.draft, password: pw, acceptFee: fee.ok, acceptMix: mix.ok })
-        .then(r => { S.sent = { txid: r.txid, to: d.to, kind: d.cancels ? 'cancel' : d.cpfpParent ? 'cpfp' : d.replaces ? 'rbf' : 'send' }; S.draft = null; S.form = null; loadWallet().then(render).catch(() => {}); render();
+        .then(r => { S.sent = { txid: r.txid, to: d.to, kind: d.release ? 'release' : d.cancels ? 'cancel' : d.cpfpParent ? 'cpfp' : d.replaces ? 'rbf' : 'send' }; if (d.release) loadCoinjoin().catch(() => {}); S.draft = null; S.form = null; loadWallet().then(render).catch(() => {}); render();
           if (S.sent.kind === 'send') celebrate('onchain', groupSats(draftTotal(d)) + ' sats'); })
         .catch(e => { sign.disabled = false; toast(e.message); });
     });
@@ -1075,7 +1114,9 @@ function sentView(accent) {
   const s = S.sent;
   // A payment to someone else can be kept as a contact (SaveContactPrompt).
   if (s.kind === 'send' && s.to && !(S.w.contacts || []).some(c => c.address === s.to) && !s.asked) { s.asked = true; setTimeout(() => saveContactPrompt(s.to, accent), 50); }
-  return [t('Broadcast ✓', 'tm c-good'), spacer(6),
+  return [s.kind === 'release' ? [t('Your coin is on its way back', 'tm c-good'), spacer(4),
+      t('Once this transaction is 6 blocks deep the round can never go out, and it ends. Follow it in the coinjoin tab.', 'bs c-soft')]
+    : t('Broadcast ✓', 'tm c-good'), spacer(6),
     t(R(s.txid), 'bs c-soft brk tap', { onclick: () => txDetail({ txid: s.txid, confirmations: 0, net: 0 }, accent, 'just sent · in the mempool') }),
     row('gap8', copyButton('📋 COPY TXID', () => s.txid, accent), tbtn('🔎 DETAILS', accent, () => txDetail({ txid: s.txid, confirmations: 0, net: 0 }, accent, 'just sent · in the mempool'))),
     spacer(8), btn('DONE', { full: true, cls: 'tm', onclick: () => { S.sheet = null; S.sent = null; render(); } })];
@@ -1441,3 +1482,11 @@ async function scanQr(done) {
   const tick = async () => { if (!m.isConnected) return; try { const r = await det.detect(v); if (r.length) { stop(); return done(r[0].rawValue); } } catch {} requestAnimationFrame(tick); };
   tick();
 }
+
+/** What ticking a held coin in coin control means, said before it is freed (the app's HeldCoins.kt). */
+const HELD_COIN_WARNING = "This coin is held by a Kilojoin round you signed whose time is over without every signature. Spending it here spends the coin the round signed, so the round's transaction can never go out: nobody else's coins are touched, and theirs are freed too once your transaction is 6 blocks deep. If the last signatures still arrive before your transaction confirms, either one may go out, never both.";
+const HELD_COIN_PAY_WARNING = "This coin is held by a Kilojoin payment round you signed whose time is over without every signature. Spending it here spends the coin the round signed, so that payment can never go out: pay it again another way if you still want to. Nobody else's coins are touched. If the last signatures still arrive before your transaction confirms, either one may go out, never both.";
+/** RECEIVE (1.8.0): which chain the address takes. */
+const RECEIVE_ONLY_BTC = "Send only Bitcoin BLAKE2b (BTC) here. Coins sent from the other chain (SHA-256) don't show in this tab: they stay at this same address on that chain, and the same keys can still spend them there.";
+/** A boxed warning, in the warning colour (the app's WarnBox). */
+function warnBox(text) { return h('div', { class: 'warnbox row gap10' }, t(R('⚠'), 'tm c-warn'), t(text, 'bs c-main grow')); }

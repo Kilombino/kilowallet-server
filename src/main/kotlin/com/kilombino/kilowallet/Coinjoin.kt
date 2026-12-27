@@ -200,6 +200,33 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
         .filter { !it.done && !(it.state.phase == PoolSession.Phase.SIGNING && it.freed) }
         .flatMap { s -> s.state.seat.coins.map { it.outpoint } }.toSet()
 
+    /** A coin of ours held by a v6 round we signed past its time ([PoolSession.State.holdOver]), not freed yet. */
+    class Held(val poolId: String, val releasableFrom: Long, val pay: Boolean)
+
+    /**
+     * Coins held by a signed round past its time, outpoint → its round, as the app's CoinjoinHub.heldOutpoints (1.8.0):
+     * still out of a normal send's choice ([lockedOutpoints]), but coin control lists them with a warning, and from
+     * [Held.releasableFrom] on the user may take them back ([release]). Only ever this wallet's own coins.
+     */
+    fun heldOutpoints(now: Long = System.currentTimeMillis() / 1000): Map<String, Held> =
+        sessions.values.map { it.state }.filter { !it.inHistory && it.holdOver(now) && it.freedAt == 0L }
+            .flatMap { st -> val h = Held(st.poolId, st.releasableFrom, isPay(st.poolId)); st.seat.coins.map { it.outpoint to h } }
+            .toMap()
+
+    /** RELEASE MY COIN: frees the held round [poolId] by hand ([PoolSession.release]), past its grace hour. */
+    fun release(poolId: String): Boolean = sessionOrNull(poolId)?.let { runCatching { it.release() }.getOrDefault(false) } ?: false
+
+    /**
+     * This wallet's transaction [txid] just spent [outpoints]: a freed round holding one of them shows "releasing"
+     * until that spend is 6 deep ([PoolSession.noteRelease]), as the app's CoinjoinHub.noteSpent.
+     */
+    fun noteSpent(outpoints: Collection<String>, txid: String) {
+        val set = outpoints.toSet()
+        val ss = sessions.values.filter { s -> s.state.freedAt > 0 && s.state.phase == PoolSession.Phase.SIGNING &&
+            s.state.seat.coins.any { it.outpoint in set } }
+        if (ss.isNotEmpty()) Thread { ss.forEach { runCatching { it.noteRelease(txid) } } }.start()
+    }
+
     /** The wallet is being forgotten: its rounds go with it. */
     fun clear() {
         sessions.values.forEach { runCatching { it.stop() } }

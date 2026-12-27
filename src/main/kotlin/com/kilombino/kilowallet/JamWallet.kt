@@ -9,6 +9,7 @@ import com.kilombino.pyblockwatch.crypto.TxParse
 import com.kilombino.pyblockwatch.data.AddressRow
 import com.kilombino.pyblockwatch.data.JamLedger
 import com.kilombino.pyblockwatch.data.JoinMarket
+import com.kilombino.pyblockwatch.data.Scanner
 import com.kilombino.pyblockwatch.data.TxConf
 import org.json.JSONArray
 import org.json.JSONObject
@@ -152,7 +153,15 @@ class JamWallet(private val dir: File, private val rpc: Rpc, val export: JoinMar
         /** Per transaction, newest first: confirmations, time, what it did to each jar (bonds apart, key -1). */
         val moves: List<Move>,
         val height: Int,
+        /**
+         * ADDRESSES (1.8.0): every address looked at, jar by jar, receive then change, and the bonds' (branch 2), each
+         * with how many of the wallet's transactions paid it ([AddressRow.txCount]) and what it holds now.
+         */
+        val rows: List<AddressRow> = emptyList(),
+        /** MINED (1.8.0): mined rewards still maturing, as the node lists them (out of [coins] and of the balance). */
+        val maturing: List<Maturing> = emptyList(),
     )
+    class Maturing(val coin: Maturity.Coin, val address: String, val path: String, val jar: Int?)
     class Move(val txid: String, val confirmations: Int, val time: Long, val net: Long, val jars: Map<Int, Long>, val fee: Long?)
 
     private class WTx(val txid: String, val confirmations: Int, val time: Long, val blockTime: Long?, val tx: TxParse.Tx, val fee: Long?)
@@ -216,7 +225,7 @@ class JamWallet(private val dir: File, private val rpc: Rpc, val export: JoinMar
                 ?: return@mapNotNull null
             val c = u.getInt("confirmations")
             JamLedger.Coin(u.getString("txid"), u.getInt("vout"), NodeWallet.sats(u.getDouble("amount")), u.optString("address", row.address),
-                row.path, row.jar, row.chainIndex, c, c <= 0)
+                row.path, row.jar, row.chainIndex, c, c <= 0, byId[u.getString("txid")]?.tx?.let { Scanner.isCoinbase(it) } ?: false)
         }.toMutableList()
         // A pruned node: the coins older than its blocks, from the UTXO set (no movements for them).
         val knownOps = coins.map { "${it.txid}:${it.vout}" }.toSet()
@@ -260,9 +269,26 @@ class JamWallet(private val dir: File, private val rpc: Rpc, val export: JoinMar
             Move(t.txid, t.confirmations, t.blockTime ?: t.time, nets.values.sum(), nets.filterValues { it != 0L }, t.fee)
         }.sortedWith(compareBy({ it.confirmations > 0 }, { if (it.confirmations > 0) it.confirmations.toLong() else -it.time }))
 
+        // MINED: rewards still maturing (listunspent leaves them out), from the node's own list.
+        val maturing = (0 until list.length()).map { list.getJSONObject(it) }.filter { it.optString("category") == "immature" }
+            .distinctBy { it.getString("txid") to it.optInt("vout") }.mapNotNull { e ->
+                val a = e.optString("address"); val p = placeOf(a)
+                Maturing(Maturity.Coin(e.getString("txid"), e.optInt("vout"), NodeWallet.sats(e.getDouble("amount")), e.optInt("blockheight")),
+                    a, p?.let { "m/84'/${export.coinType}'/${it.jar}'/${it.branch}/${it.index}" } ?: "", p?.jar)
+            }
+
+        // ADDRESSES: which addresses a standing transaction of the wallet paid, and what each holds now.
+        val paid = HashMap<String, Int>()
+        for (t in txs) for (o in t.tx.outputs) rowOf(o.scriptPubKey)?.let { r -> paid[r.scriptHash] = (paid[r.scriptHash] ?: 0) + 1 }
+        // By derivation path: the node writes a test network's addresses with its own prefix, the rows with the app's.
+        val held = coins.groupBy { it.path }.mapValues { (_, l) -> l.filter { !it.pending }.sumOf { it.value } to l.filter { it.pending }.sumOf { it.value } }
+        // A mined reward still maturing is the address's too (the app counts it in COINS and MINED).
+        val maturingAt = maturing.groupBy { it.path }.mapValues { (_, l) -> l.sumOf { it.coin.value } }
+        val shown = rows.map { r -> val (c, u) = held[r.path] ?: (0L to 0L); r.copy(confirmed = c + (maturingAt[r.path] ?: 0L), unconfirmed = u, txCount = paid[r.scriptHash] ?: 0) }
+
         val total = coins.sumOf { it.value }
         return View(total, coins.filter { it.pending }.sumOf { it.value }, coins.filter { it.bond }.sumOf { it.value },
-            coins, true, earnings, bondStates, moves, tip)
+            coins, true, earnings, bondStates, moves, tip, shown, maturing)
     }
 
     // ------------------------------------------------------------------ bond alerts

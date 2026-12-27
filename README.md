@@ -14,8 +14,8 @@ phone, that reads the chain straight from your own node — no Electrum server.
 
 - **Three wallets, as the app** (since 0.13.0): 🔥 HOT (it signs), 👁 WATCH (an xpub; it sends by
   PSBT) and 🫙 JM, your Jam (JoinMarket) wallet read-only from Jam's `kilowallet-jm:v1:` export: its
-  five jars and their coins, the movements of the jars you open, what it earned as a maker (the app's
-  `JamLedger`) and its fidelity bonds with their state, value and alerts (7 days before unlocking,
+  ALL JARS or one jar with ACTIVITY, COINS, MINED and ADDRESSES (since 0.16.0, as the app's 1.8.0), and
+  below 5 JARS, EARNINGS (what it earned as a maker, the app's `JamLedger`) and BONDS: its fidelity bonds with their state, value and alerts (7 days before unlocking,
   unlocked, no longer counting: StartOS notifications, Telegram, the page). A switch at the top, one
   password and one vault for the three; each its own node wallet. A server with one wallet from
   before 0.13.0 keeps it as it is (a watch-only one moves to the WATCH slot, same node wallet).
@@ -44,7 +44,10 @@ phone, that reads the chain straight from your own node — no Electrum server.
   asynchronous rounds (Kilojoin v6, as the app since 1.5.0: longer windows, every answer acknowledged by the creator,
   rounds written to disk before anything is acknowledged), ask to close, accept or refuse, sign after the server
   checks your output, change and fee; coins in a live round are left out of sends, and mixed coins
-  are flagged so they are not spent together with others. Alerts through your own Telegram bot,
+  are flagged so they are not spent together with others. RELEASE MY COIN (since 0.16.0, as the app's
+  1.8.0): an hour after a signed v6 round got stuck, SEND moves its coins to a new address of this wallet
+  of the pool's type (all of them, the fee you pick, RBF); the card shows "releasing N/6" until that spend
+  is 6 deep and the round ends. Alerts through your own Telegram bot,
   a sound in the browser, StartOS notifications, and an optional sign-on-its-own. Native SegWit
   (bc1q) hot wallets only.
 - **Ark** (beta, opt-in): the app's ARK tab, through the Paperclip Ark server

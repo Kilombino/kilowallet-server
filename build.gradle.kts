@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "com.kilombino.kilowallet"
-version = "0.15.1"
+version = "0.16.0"
 
 kotlin {
     jvmToolchain(17)
@@ -40,6 +40,7 @@ sourceSets {
             // the few Scanner names it reads are in src/main/kotlin/.../data/ScannerStub.kt.
             include("com/kilombino/pyblockwatch/data/JamLedger.kt")
             include("com/kilombino/pyblockwatch/data/ScannerStub.kt")
+            include("com/kilombino/pyblockwatch/ui/i18n/I18nStub.kt") // JoinMarket.jarName's I18n.keep (1.8.0)
             // PAY THROUGH JOINBLAKET (1.6.0): the app's JoinMarket taker, as is, and the market feed of the send screen.
             // Its Electrum lookup is not used here (the node by RPC is): ElectrumStub.kt stands in for the client.
             include("com/kilombino/pyblockwatch/joinblaket/**")
