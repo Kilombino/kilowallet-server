@@ -1230,6 +1230,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             // RELEASE MY COIN (1.8.0): from when, whether now, and "releasing N/6" once a spend of its coins is seen.
             .put("releasableFrom", st.releasableFrom).put("releasable", st.releasable(System.currentTimeMillis() / 1000))
             .put("releasing", st.releasing).put("conflictConfs", st.conflictConfs)
+            // 1.8.1: a spend of its coin seen (the mempool is enough): the round leaves the page until it vanishes again.
+            .put("spendSeen", st.spendSeen)
             .put("outpoints", JSONArray(st.seat.coins.map { it.outpoint }))
             .put("calledOff", st.calledOff).put("depth", PoolSession.DEPTH)
             .put("sending", st.terms.v6 && !st.postedSig && coinjoin.sessionOrNull(st.poolId)?.signed == true)

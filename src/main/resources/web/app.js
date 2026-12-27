@@ -925,24 +925,15 @@ function sendForm(accent) {
     // Coins a signed Kilojoin round still holds (HeldCoinsList): never picked on their own, but there to take back.
     if (held.length) {
       const now = Date.now() / 1000;
-      kids.push(spacer(6), t('Held by a Kilojoin round', 'lM c-warn'));
+      kids.push(spacer(6), t('Stuck in a pool', 'lM c-warn'));
       held.forEach(c => {
         const ready = now >= c.held.from;
         const r = row(ready ? 'rowtap' : '', h('span', { style: { width: '26px', flex: 'none', color: COLORS.warn } }, R('⛓')),
           weight(t(R(balAmount(c.value)), 'bm', { style: { color: ready ? COLORS.main : COLORS.faint } }),
             t(R(`${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-faint'),
-            t(ready ? 'held by a round you signed whose time is over: tap to free it and use it'
-              : `held by a round you signed: it can be released from ${heldTime(c.held.from)}`, 'bs c-warn')));
+            t(stuckLine(c.held.from), 'bs c-warn')));
         r.style.padding = '4px 0';
-        if (ready) r.also(() => {
-          const d = dialog({ title: 'Use a coin held by a Kilojoin round?', body: [t(c.held.pay ? HELD_COIN_PAY_WARNING : HELD_COIN_WARNING, 'bs')],
-            buttons: [tbtn('KEEP IT HELD', COLORS.soft, () => d.close()), tbtn('FREE IT AND USE IT', COLORS.warn, async () => {
-              d.close();
-              try { await api('coinjoin/release', { pool: c.held.pool }); } catch (e) { return toast(e.message); }
-              await loadWallet().catch(() => {}); loadCoinjoin().catch(() => {});
-              f.coins.add(c.outpoint); render();
-            })] });
-        });
+        if (ready) r.also(() => stuckCoinDialog(c, () => { f.coins.add(c.outpoint); render(); }));
         kids.push(r);
       });
     }
@@ -1483,9 +1474,29 @@ async function scanQr(done) {
   tick();
 }
 
-/** What ticking a held coin in coin control means, said before it is freed (the app's HeldCoins.kt). */
-const HELD_COIN_WARNING = "This coin is held by a Kilojoin round you signed whose time is over without every signature. Spending it here spends the coin the round signed, so the round's transaction can never go out: nobody else's coins are touched, and theirs are freed too once your transaction is 6 blocks deep. If the last signatures still arrive before your transaction confirms, either one may go out, never both.";
-const HELD_COIN_PAY_WARNING = "This coin is held by a Kilojoin payment round you signed whose time is over without every signature. Spending it here spends the coin the round signed, so that payment can never go out: pay it again another way if you still want to. Nobody else's coins are touched. If the last signatures still arrive before your transaction confirms, either one may go out, never both.";
+/** A coin stuck in a pool (the app's HeldCoins.kt, 1.8.1): what spending it means, said before it is ticked. */
+const HELD_COIN_WARNING = "This coin is stuck in a Kilojoin round you signed whose time is over without every signature. Spending it unlocks it: once your spend is out, the round's transaction can never go out, and nobody else's coins are touched (theirs are freed once your spend is 6 blocks deep). Until your spend is sent, the round could still take the coin if the last signatures arrive: you lose nothing (you get your mixed output), but this payment would then fail and have to be made again.";
+const HELD_COIN_PAY_WARNING = "This coin is stuck in a Kilojoin payment round you signed whose time is over without every signature. Spending it unlocks it: once your spend is out, that payment through the pool can never go out (pay it again another way if you still want to), and nobody else's coins are touched. Until your spend is sent, the round could still take the coin if the last signatures arrive: the payment through the pool is then made, and this one would fail and have to be made again.";
+/** The line under a coin stuck in a pool: spendable now, or from when (the hour of grace after the time to sign). */
+const stuckLine = from => Date.now() / 1000 >= from ? 'Coin stuck in a pool — spend it to unlock it' : `Coin stuck in a pool — available after ${heldTime(from)}`;
+/** Asked before a stuck coin is freed (no transaction) and used; then [then] (tick it), the wallet read again. */
+function stuckCoinDialog(c, then) {
+  const d = dialog({ title: 'Spend a coin stuck in a pool?', body: [t(c.held.pay ? HELD_COIN_PAY_WARNING : HELD_COIN_WARNING, 'bs')],
+    buttons: [tbtn('KEEP IT HELD', COLORS.soft, () => d.close()), tbtn('SPEND IT', COLORS.warn, async () => {
+      d.close();
+      try { await api('coinjoin/release', { pool: c.held.pool }); } catch (e) { return toast(e.message); }
+      await loadWallet().catch(() => {}); loadCoinjoin().catch(() => {});
+      then();
+    })] });
+}
+/** SPEND IT from COINS: the coin freed, then SEND with only that coin ticked. */
+function spendStuckCoin(c) {
+  stuckCoinDialog(c, () => {
+    S.form = { to: '', amount: '', rate: '', max: false, coinControl: true, coins: new Set([c.outpoint]), extra: [] };
+    S.tab = 'btc'; S.sheet = 'send'; S.draft = null; S.sent = null; S.psbt = null;
+    render(); window.scrollTo(0, 0);
+  });
+}
 /** RECEIVE (1.8.0): which chain the address takes. */
 const RECEIVE_ONLY_BTC = "Send only Bitcoin BLAKE2b (BTC) here. Coins sent from the other chain (SHA-256) don't show in this tab: they stay at this same address on that chain, and the same keys can still spend them there.";
 /** A boxed warning, in the warning colour (the app's WarnBox). */

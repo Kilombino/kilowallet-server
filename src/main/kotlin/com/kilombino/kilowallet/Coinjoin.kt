@@ -209,7 +209,8 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
      * [Held.releasableFrom] on the user may take them back ([release]). Only ever this wallet's own coins.
      */
     fun heldOutpoints(now: Long = System.currentTimeMillis() / 1000): Map<String, Held> =
-        sessions.values.map { it.state }.filter { !it.inHistory && it.holdOver(now) && it.freedAt == 0L }
+        // Not once a spend of them is seen (1.8.1): that spend unlocked them.
+        sessions.values.map { it.state }.filter { !it.inHistory && it.holdOver(now) && it.freedAt == 0L && !it.spendSeen }
             .flatMap { st -> val h = Held(st.poolId, st.releasableFrom, isPay(st.poolId)); st.seat.coins.map { it.outpoint to h } }
             .toMap()
 

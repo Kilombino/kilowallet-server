@@ -90,7 +90,7 @@ const wtKind = c => c.change ? 'change' : 'receive';
 function wtCoinDialog(c, accent) {
   txDetail(null, accent, `${c.path} · ${wtKind(c)} · ` + street(balAmount(c.value)), {
     kind: 'address', id: c.address, extra: [t(R(street(balAmount(c.value)) + ' · ' + tr(wtConfText(c.confirmations)) + ` · ${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft'),
-      c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null] });
+      c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null, c.held ? t(stuckLine(c.held.from), 'bs c-warn') : null, c.held && isHot() && Date.now() / 1000 >= c.held.from ? tbtn('SPEND IT', COLORS.warn, e => { e.stopPropagation(); spendStuckCoin(c); }, 'ls', { style: { padding: '0', alignSelf: 'flex-start' } }) : null] });
 }
 
 /**
@@ -114,7 +114,7 @@ function wtToggle(addr) {
 function wtCoinRow(c, accent, inner) {
   const r = row('rowtap item', weight(inner ? t(R(`${c.outpoint.slice(0, 8)}…:${c.outpoint.split(':')[1]}`), 'bs c-soft')
       : [t(R(shortAddress(c.address)), 'bm c-main'), t(R(`${c.path}  ·  ${tr(wtKind(c))}`), 'bs c-faint')],
-    c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null),
+    c.mixed ? t('🌀 mixed', 'bs c-good') : null, c.inRound ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null, c.held ? t(stuckLine(c.held.from), 'bs c-warn') : null, c.held && isHot() && Date.now() / 1000 >= c.held.from ? tbtn('SPEND IT', COLORS.warn, e => { e.stopPropagation(); spendStuckCoin(c); }, 'ls', { style: { padding: '0', alignSelf: 'flex-start' } }) : null),
     col('ae', t(R(street(balAmount(c.value))), 'bm b', { style: { color: accent } }),
       t(wtConfText(c.confirmations), 'bs', { style: { color: c.confirmations === 0 ? COLORS.warn : c.confirmations >= 6 ? COLORS.good : COLORS.soft } }))).also(() => wtCoinDialog(c, accent));
   if (inner) r.style.marginLeft = '16px';
@@ -134,7 +134,7 @@ function wtCoins(w, accent) {
     const lo = cs[0].confirmations, hi = cs[cs.length - 1].confirmations;
     const total = cs.reduce((a, c) => a + c.value, 0);
     const r = row('rowtap item', weight(t(R(shortAddress(addr)), 'bm c-main'), t(R(`${cs[0].path}  ·  ${tr(wtKind(cs[0]))}`), 'bs c-faint'),
-      cs.some(c => c.mixed) ? t('🌀 mixed', 'bs c-good') : null, cs.some(c => c.inRound) ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null,
+      cs.some(c => c.mixed) ? t('🌀 mixed', 'bs c-good') : null, cs.some(c => c.inRound) ? t('in a pool waiting for people: sending it leaves that pool', 'bs c-warn') : null, cs.some(c => c.held) ? t(stuckLine(cs.find(c => c.held).held.from), 'bs c-warn') : null,
       t((isOpen ? '▾ ' : '▸ ') + `${cs.length} coins`, 'bs', { style: { color: accent, padding: '2px 0' } })),
       col('ae', t(R(street(balAmount(total))), 'bm b', { style: { color: accent } }),
         t(R(lo === hi ? tr(wtConfText(lo)) : `${lo}–${hi} conf`), 'bs', { style: { color: lo === 0 ? COLORS.warn : lo >= 6 ? COLORS.good : COLORS.soft } }))).also(() => wtToggle(addr));

@@ -46,8 +46,9 @@ phone, that reads the chain straight from your own node — no Electrum server.
   checks your output, change and fee; coins in a live round are left out of sends, and mixed coins
   are flagged so they are not spent together with others. RELEASE MY COIN (since 0.16.0, as the app's
   1.8.0): an hour after a signed v6 round got stuck, SEND moves its coins to a new address of this wallet
-  of the pool's type (all of them, the fee you pick, RBF); the card shows "releasing N/6" until that spend
-  is 6 deep and the round ends. Alerts through your own Telegram bot,
+  of the pool's type (all of them, the fee you pick, RBF). A coin stuck in a pool (1.8.1) can also just be
+  spent from COINS or coin control (SPEND IT); either way the round leaves the tab as soon as the spend is
+  seen. Alerts through your own Telegram bot,
   a sound in the browser, StartOS notifications, and an optional sign-on-its-own. Native SegWit
   (bc1q) hot wallets only.
 - **Ark** (beta, opt-in): the app's ARK tab, through the Paperclip Ark server

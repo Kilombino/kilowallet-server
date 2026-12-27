@@ -83,9 +83,11 @@ function coinjoinScreen(accent) {
   if (C.pick) { if (C.join && C.join.pool.private) parts.push(privatePoolPanel(accent)); parts.push(coinPicker(accent)); return parts; }
   if (C.create) { parts.push(C.create.confirm ? createConfirm(accent) : createForm(accent)); return parts; }
   const mine = st.mine || [];
-  // A round freed by hand (FREE MY COIN) is over for the user: HISTORY, though it is still watched.
+  // A round freed by hand is over for the user: HISTORY, though it is still watched. A held round whose coin was
+  // spent (1.8.1, seen in the mempool is enough) leaves the tab at once, and shows again if that spend vanishes.
   const over = p => ['CONFIRMED', 'ABORTED', 'REJECTED'].includes(p.phase) || p.freed;
-  const active = mine.filter(p => !over(p)), finished = mine.filter(over);
+  const shown = mine.filter(p => !p.spendSeen);
+  const active = shown.filter(p => !over(p)), finished = shown.filter(over);
   const waiting = st.waitingExact || [];
   if (C.cjTab == null) C.cjTab = active.length || waiting.length ? 1 : 0;
   parts.push(h('div', { class: 'subtabs', style: { '--a': accent } }, ['POOLS', 'IN PROGRESS', 'HISTORY'].map((l, i) =>
