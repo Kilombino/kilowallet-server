@@ -256,9 +256,9 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
      * per mixed output the pool gives each person (several in Kilojoin v4), and the change.
      */
     private fun pick(secret: Vault.Secret, w: NodeWallet, us: List<NodeWallet.Utxo>, outputs: Int, mixes: List<ByteArray>? = null): Pick {
-        val master = Spend.master(secret)
         val paths = us.map { coinPath(w, it) }
-        return pickNodes(w, us, paths.map { Bip32Priv.derivePath(master, it) }, paths, outputs, mixes)
+        val nodes = Spend.withMaster(secret) { master -> paths.map { Bip32Priv.derivePath(master, it) } }
+        try { return pickNodes(w, us, nodes, paths, outputs, mixes) } finally { nodes.forEach { it.chainCode.fill(0) } }
     }
 
     /**
@@ -340,10 +340,12 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
     /** A destination's name and key start, for a round's card: set by the server. */
     @Volatile var destWhich: ((String) -> String?)? = null
 
-    /** Mixed-output scripts seats still count on: rounds not over, or over after we posted ours. */
+    /**
+     * Mixed-output scripts seats still count on: rounds not over, or over after ours went out to the
+     * creator, acknowledged or not (the app's State.keepsMixScripts, Kilowallet 1.8.3/1.8.4).
+     */
     fun heldScripts(): Set<String> = sessions.values.map { it.state }.filter { st ->
-        val ended = st.phase == PoolSession.Phase.ABORTED || st.phase == PoolSession.Phase.REJECTED
-        !(ended && !st.postedOutput) && !isPay(st.poolId)
+        st.keepsMixScripts && !isPay(st.poolId)
     }.flatMap { it.mixScripts.map { m -> m.toHex() } }.toSet()
 
     private val destFile = File(dir, "coinjoin-dest.json")
@@ -385,7 +387,7 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
         val a = afterExact[address] ?: return
         if (amount != a.value) { afterExact.remove(address); return }
         val path = "m/${if (a.type == ScriptType.P2TR) 86 else 84}'/0'/0'/0/${a.index}"
-        a.node = Bip32Priv.derivePath(Spend.master(secret), path); a.path = path
+        a.node = Spend.withMaster(secret) { Bip32Priv.derivePath(it, path) }; a.path = path
     }
 
     private fun checkExact() {
@@ -418,10 +420,16 @@ class Coinjoin(private val dir: File, private val rpc: Rpc, private val walletPr
         }
     }
 
-    fun sign(secret: Vault.Secret, poolId: String) {
+    /**
+     * [shownTxid]: the transaction the page showed when SIGN was pressed (Kilowallet 1.8.6): the session
+     * signs only that one, and only before its time to sign ends; anything else is refused unsigned.
+     */
+    fun sign(secret: Vault.Secret, poolId: String, shownTxid: String? = null) {
         val s = session(poolId)
-        val master = Spend.master(secret)
-        s.sign(s.state.coinPaths.map { Bip32Priv.derivePath(master, it).key })
+        val keys = Spend.withMaster(secret) { master ->
+            s.state.coinPaths.map { p -> Bip32Priv.derivePath(master, p).let { n -> n.chainCode.fill(0); n.key } }
+        }
+        s.sign(keys, shownTxid)
     }
 
     // ------------------------------------------------------------------ open pools

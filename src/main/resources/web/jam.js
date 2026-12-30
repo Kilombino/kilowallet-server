@@ -40,7 +40,7 @@ function jamStatus(j, a) {
     tbtn('retry', a, () => jamRefresh(), 'bs', { style: { alignSelf: 'flex-start' } }));
   if (j.importing) return panel(a, row('gap10', dot(a, true), col('', t('reading your history', 'bm', { style: { color: a } }),
     explain("The node is looking through the chain for this wallet's coins and movements. It can take from a minute to a while; this page updates by itself."))));
-  return panel(a, row('gap10', dot(COLORS.good, false), t('scan complete', 'bm c-good')),
+  return panel(a, scanLine(),
     spacer(6), t(R(tr('server: ') + tr('your node')), 'bs c-soft'),
     t(R(tr('node wallet: ') + (j.node || '')), 'bs c-faint'),
     t(R(`height ${j.height || 0}`), 'bs c-faint'));

@@ -356,7 +356,7 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             .put("mode", when { hasHot() -> HOT; hasWatch() -> WATCH; hasJam() -> JAM; else -> "" }).put("unlocked", authed(ex))
             .put("wallets", JSONObject().put(HOT, hasHot()).put(WATCH, hasWatch()).put(JAM, hasJam()))
             .put("view", if (hasAny()) viewOf(ex) else JSONObject.NULL)
-            .put("version", version()).put("chain", chain.json()))
+            .put("version", version()).put("chain", chain.json()).put("node", rpc.statusJson()))
         // A node on another chain (or not known yet to be on this one): nothing but locking goes through.
         if (!chain.ok && p != "/api/lock") return reply(ex, 503, err(chain.title() + ". " + chain.message()).put("chain", chain.json()))
         val b = if (ex.requestMethod == "POST") body(ex) else JSONObject()
@@ -1110,7 +1110,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             }
             "/api/coinjoin/close" -> { coinjoin.session(b.getString("pool")).requestClose(); reply(ex, 200, ok()) }
             "/api/coinjoin/vote" -> { coinjoin.session(b.getString("pool")).vote(b.getBoolean("accept")); reply(ex, 200, ok()) }
-            "/api/coinjoin/sign" -> { coinjoin.sign(recheck(b), b.getString("pool")); reply(ex, 200, ok()) }
+            // The txid the page showed (1.8.6): only that transaction is signed, and only in its time to sign.
+            "/api/coinjoin/sign" -> { coinjoin.sign(recheck(b), b.getString("pool"), b.optString("txid").ifEmpty { null }); reply(ex, 200, ok()) }
             "/api/coinjoin/leave" -> { coinjoin.session(b.getString("pool")).leave(); reply(ex, 200, ok()) }
             // RELEASE MY COIN (the app's 1.8.0): an hour after the time to sign of a v6 round signed but stuck, its coins
             // stop being held here (PoolSession.release, which keeps that hour); with "move", also a new address of this
@@ -1245,6 +1246,8 @@ class Web(private val dir: File, private val rpc: Rpc, port: Int, arkRpc: ArkRpc
             .put("planFee", plan?.fee ?: 0).put("planPeople", st.round.size).put("planCoins", plan?.coins?.size ?: 0)
             .put("planIdentical", plan?.outputs?.count { it.value == st.terms.amount } ?: 0)
             .put("planPayments", if (st.terms.v5) st.terms.payments.size else 0)
+            // The transaction SIGN is pressed on: sent back with it, so a different one is never signed (1.8.6).
+            .put("planTxid", plan?.let { CoinjoinTx.txid(it) } ?: "")
             // When it went out and ended, for HISTORY (as the app since 1.4.0).
             .put("sentAt", st.sentAt).put("endedAt", st.endedAt).put("created", st.created)
     }

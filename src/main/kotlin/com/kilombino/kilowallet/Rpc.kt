@@ -16,6 +16,16 @@ class Rpc(private val url: String, private val user: String?, private val pass: 
 
     class RpcError(val code: Int, message: String) : Exception(message)
 
+    /**
+     * Whether the node answers, said as such (Kilowallet 1.8.6): when it last answered a call (ms since
+     * 1970, 0: not since Kilowallet started), and why the last call got no answer (null: it answered).
+     * Only this node is ever asked: when it doesn't answer, the figures on the page are its last ones.
+     */
+    @Volatile var answeredAt: Long = 0; private set
+    @Volatile var unreachable: String? = null; private set
+
+    fun statusJson(): JSONObject = JSONObject().put("answeredAt", answeredAt).put("unreachable", unreachable ?: JSONObject.NULL)
+
     private fun auth(): String {
         val pair = if (cookie != null) File(cookie).readText().trim() else "${user ?: ""}:${pass ?: ""}"
         return "Basic " + Base64.getEncoder().encodeToString(pair.toByteArray())
@@ -30,11 +40,20 @@ class Rpc(private val url: String, private val user: String?, private val pass: 
         c.setRequestProperty("Content-Type", "application/json")
         val body = JSONObject().put("jsonrpc", "1.0").put("id", "kilowallet").put("method", method)
             .put("params", JSONArray().also { a -> params.forEach { a.put(it ?: JSONObject.NULL) } })
-        c.outputStream.use { it.write(body.toString().toByteArray()) }
-        val code = c.responseCode
-        val text = (if (code < 400) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }
-            ?: throw RpcError(code, "HTTP $code from the node")
+        var code = 0; var text: String? = null
+        try {
+            c.outputStream.use { it.write(body.toString().toByteArray()) }
+            code = c.responseCode
+            text = (if (code < 400) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }
+        } catch (e: java.io.IOException) {
+            // Nothing came back (refused, timed out, unknown host): the node is not answering.
+            unreachable = e.message?.take(200) ?: e.javaClass.simpleName
+            throw e
+        }
         c.disconnect()
+        // Any reply is an answer (an RPC error, the node still loading, refused credentials): it is up.
+        answeredAt = System.currentTimeMillis(); unreachable = null
+        if (text == null) throw RpcError(code, "HTTP $code from the node")
         if (code == 401) throw RpcError(401, "the node refused the RPC credentials")
         val o = JSONObject(text)
         if (!o.isNull("error")) {

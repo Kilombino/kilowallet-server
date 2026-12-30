@@ -222,15 +222,14 @@ class JoinBlaket(
         require(w.type == ScriptType.P2WPKH) { NOT_SUPPORTED }
         require(coins.isNotEmpty()) { NO_COINS }
         val to = destinationScript(recipient) ?: throw IllegalArgumentException(ONLY_PLAIN)
-        val master = Spend.master(secret)
-        val takerCoins = coins.map { u ->
+        val takerCoins = Spend.withMaster(secret) { master -> coins.map { u ->
             require(u.type == ScriptType.P2WPKH) { NOT_SUPPORTED }
             val node = Bip32Priv.derivePath(master, "m/84'/0'/0'/${u.branch}/${u.index}")
             // Each key must spend its coin's address: a mismatch would only fail later, at the makers.
             check(node.publicKey().contentEquals(w.pubkey(u.branch, u.index))) { "These words do not match this wallet's key." }
             val height = if (u.confirmations > 0) tip - u.confirmations + 1 else 0
-            TakerCoin(u.txid, u.vout.toLong(), u.value, node.key, height)
-        }
+            TakerCoin(u.txid, u.vout.toLong(), u.value, node.key, height).also { node.chainCode.fill(0) }
+        } }
         // A fresh change address of this wallet, taken now: no other send or pool can be given it.
         val change = w.freshChange().second
         val request = TakerRequest(networkAddress(to, recipient), amount, feeRate, takerCoins, network.p2wpkhAddress(change), sweep = sweep)

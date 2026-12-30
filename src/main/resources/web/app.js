@@ -134,17 +134,42 @@ window.addEventListener('load', () => boot().catch(e => { $app.replaceChildren(h
 async function loadWallet() {
   if (S.view === 'jam') {
     // 🫙 JAM: its own view (jam.js); the BTC wallets' page state stays as it was.
-    JM.st = await api('jam');
+    try { JM.st = await api('jam'); } finally { await nodeStatus(); }
     S.nextAt = Date.now() + REFRESH * 1000;
     if (!loadWallet.done && JM.st.settings) S.street = JM.st.settings.streetDefault !== false;
     loadWallet.done = true;
     return;
   }
-  S.w = await api('wallet');
+  try { S.w = await api('wallet'); } finally { await nodeStatus(); }
   S.nextAt = Date.now() + REFRESH * 1000;
   if (!C.st) loadCoinjoin().catch(() => {});
   if (!loadWallet.done && S.w.settings) S.street = S.w.settings.streetDefault !== false;
   loadWallet.done = true;
+}
+
+/** Whether the node answered the last look (Kilowallet 1.8.6): never guessed, read from the server each time. */
+async function nodeStatus() {
+  const me = await api('state').catch(() => null);
+  if (me && S.me) S.me.node = me.node || null;
+}
+const hhmmMs = ms => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+/**
+ * Under the balance, only while the node doesn't answer (the app's ServerNotAnswering): that it is
+ * the node, the time of its last answer, and that no other one is used instead. The figures above are its last ones.
+ */
+function nodeNotAnswering() {
+  const n = S.me && S.me.node; if (!n || !n.unreachable) return null;
+  return [spacer(6), t("Your node isn't answering.", 'bs c-warn'),
+    t(n.answeredAt > 0 ? `Its last answer was at ${hhmmMs(n.answeredAt)}.` : "It hasn't answered since the app opened.", 'ls c-soft'),
+    t('Only this server is used, never another one instead.', 'ls c-faint'),
+    t(R(String(n.unreachable).slice(0, 160)), 'ls c-faint')];
+}
+
+/** "scan complete" only when the node answered the last look; else said as it is (the app's ServerStatus.answered). */
+function scanLine() {
+  const n = S.me && S.me.node;
+  if (n && n.unreachable) return row('gap10', dot(COLORS.warn, false), t('Not answering now: the balance shown is the last one seen.', 'bm c-warn'));
+  return row('gap10', dot(COLORS.good, false), t('scan complete', 'bm c-good'));
 }
 
 /** Something is being typed or chosen: a refresh would wipe it, so it waits. */
@@ -704,7 +729,7 @@ function scanStatus(w, accent) {
     tbtn('retry', accent, () => loadWallet().then(render).catch(e => toast(e.message)), 'bs', { style: { alignSelf: 'flex-start' } }));
   if (w.importing) return panel(accent, row('gap10', dot(accent, true), col('', t('reading your history', 'bm', { style: { color: accent } }),
     explain("The node is looking through the chain for this wallet's coins and movements. It can take from a minute to a while; this page updates by itself."))));
-  return panel(accent, row('gap10', dot(COLORS.good, false), t('scan complete', 'bm c-good')),
+  return panel(accent, scanLine(),
     spacer(6), t(R(tr('server: ') + tr('your node')), 'bs c-soft'),
     t(R(tr('node wallet: ') + (w.node || '')), 'bs c-faint'));
 }
@@ -740,9 +765,10 @@ function balanceCard(w, accent) {
   const type = (S.view === 'watch' ? w.type : (isHot() && safeGet('kw.recvTr') === '1' && w.taproot) ? 'P2TR' : 'P2WPKH');
   return panel(accent,
     row('', label('BTC balance', accent), h('div', { class: 'grow' }), streetEye(),
-      t(R(left >= 60 ? `↻ ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : `↻ ${left}s`), 'bs c-faint', { id: 'countdown' }), hspace(8), dot(COLORS.good, false, 7)),
+      t(R(left >= 60 ? `↻ ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : `↻ ${left}s`), 'bs c-faint', { id: 'countdown' }), hspace(8), dot(S.me && S.me.node && S.me.node.unreachable ? COLORS.warn : COLORS.good, false, 7)),
     spacer(6),
     balanceFigure(total, accent),
+    nodeNotAnswering(),
     spacer(8),
     row('', t(street('≈ ' + (value || fiatMissing(S.fiat))), 'hs c-main grow'), fiatPicker(accent)),
     w.pending ? [spacer(4), t(street('unconfirmed: ' + balAmount(w.pending)), 'bs c-warn')] : null,

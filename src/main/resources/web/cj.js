@@ -376,7 +376,8 @@ function myPool(p, accent, color) {
         }
         kids.push(b('SIGN', true, async () => {
           let pw; try { pw = await askPassword('Sign the coinjoin', "Unlock to sign your coins' inputs"); } catch { return; }
-          cjAct('coinjoin/sign', { pool: p.id, password: pw });
+          // The transaction checked above, and only that one (1.8.6): if it changed meanwhile, nothing is signed.
+          cjAct('coinjoin/sign', Object.assign({ pool: p.id, password: pw }, p.planTxid ? { txid: p.planTxid } : {}));
         }));
       }
       break;

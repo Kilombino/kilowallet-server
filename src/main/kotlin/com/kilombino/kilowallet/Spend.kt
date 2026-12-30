@@ -219,15 +219,29 @@ object Spend {
 
     fun master(secret: Vault.Secret) = Bip32Priv.fromSeed(Bip39.toSeed(secret.words, secret.passphrase))
 
+    /**
+     * [f] with the master key of [secret]'s words, as the app's withMaster (Kilowallet 1.8.6): the seed
+     * and the master chain code are wiped afterwards, whatever [f] does (a key that doesn't match
+     * throws). The scalars are BigIntegers, which can't be wiped: callers drop them when done.
+     */
+    inline fun <T> withMaster(secret: Vault.Secret, f: (Bip32Priv.ExtendedPrivKey) -> T): T {
+        val seed = Bip39.toSeed(secret.words, secret.passphrase)
+        try {
+            val master = Bip32Priv.fromSeed(seed)
+            try { return f(master) } finally { master.chainCode.fill(0) }
+        } finally { seed.fill(0) }
+    }
+
     fun accountKey(secret: Vault.Secret, t: ScriptType) = Bip32Priv.accountXpub(master(secret), purpose = purpose(t), account = 0)
 
     /** Hot wallet: sign every input (unified sighash, Core's low-R grind) and give back the raw transaction. */
     fun sign(secret: Vault.Secret, d: Draft): TxBuilder.Signed {
-        val m = master(secret)
-        val inputs = d.inputs.map { u ->
-            // Each coin with its own account's key: BIP-84, or BIP-86 for a Taproot one.
-            val k = Bip32Priv.derivePath(m, "m/${purpose(u.type)}'/0'/0'/${u.branch}/${u.index}")
-            TxBuilder.Input(u.txid, u.vout, u.value, k.key, k.publicKey(), 0xfffffffdL, u.type)
+        val inputs = withMaster(secret) { m ->
+            d.inputs.map { u ->
+                // Each coin with its own account's key: BIP-84, or BIP-86 for a Taproot one.
+                val k = Bip32Priv.derivePath(m, "m/${purpose(u.type)}'/0'/0'/${u.branch}/${u.index}")
+                TxBuilder.Input(u.txid, u.vout, u.value, k.key, k.publicKey(), 0xfffffffdL, u.type).also { k.chainCode.fill(0) }
+            }
         }
         return TxBuilder.build(inputs, d.outputs, unified = true, grindLowR = true)
     }
