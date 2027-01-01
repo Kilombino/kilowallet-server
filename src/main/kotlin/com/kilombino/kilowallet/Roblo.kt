@@ -306,7 +306,8 @@ class Roblo(
                 b.sendText(s(0), s(1), s(2), s(3), s(4))
             }
             "openWS" -> b.openWS(s(0), s(1))
-            "sendWsMessage" -> b.sendWsMessage(s(0), s(1), s(2))
+            "sendWsMessage" -> b.sendWsMessageOrClose(s(0), s(1))
+            "closeWS" -> b.closeWS(s(0))
             "walletPay" -> b.walletPay(s(0), s(1), d(2), s(3), d(4))
             "walletAddress" -> b.walletAddress(s(0), s(1), s(2))
             else -> return false
@@ -364,7 +365,7 @@ class Roblo(
         /** Every async method of the bridge the page's shim forwards (the wallet ones only when offered). */
         val ASYNC = listOf("generateRoboname", "generateRobohash", "copyToClipboard", "shareText", "keepScreenOn", "getTorStatus",
             "getRecentLogs", "restart", "getEncryptedStorage", "setEncryptedStorage", "deleteEncryptedStorage", "sendRequest", "sendBinary",
-            "getBinary", "sendText", "openWS", "sendWsMessage")
+            "getBinary", "sendText", "openWS", "sendWsMessage", "closeWS")
 
         /** The functions of window.AndroidRobosats the bridge's answers call (anything else is dropped). */
         val PAGE_CALLBACKS = setOf("onResolvePromise", "onRejectPromise", "onWSMessage", "onWsError", "onWsClose", "onNavigationIntent")
@@ -429,6 +430,10 @@ class Roblo(
                 """var A={hostInfo:function(){return JSON.stringify(info);},appVersion:function(){return info.version;},isClearnet:function(){return false;},""" +
                 """hostExplorer:function(){return explorer;},takePendingNavigation:function(){return '';},setNetworkMode:function(p,c,h){q('setNetworkMode',[!!p,false,'']);}};""" +
                 """[$methods].forEach(function(m){A[m]=function(){q(m,Array.prototype.slice.call(arguments));};});""" +
+                // 0.16.5: the page's sendWsMessage(id, message) expects an answer at once; this bridge is
+                // asynchronous, so it says "sent" and a send with no socket behind it closes that
+                // connection from the server's side (sendWsMessageOrClose).
+                """A.sendWsMessage=function(id,m){q('sendWsMessage',[id,m]);return true;};""" +
                 """Object.defineProperty(window,'AndroidAppRobosats',{value:A,writable:false,configurable:false});""" +
                 """var CB=[$callbacks];""" +
                 """window.addEventListener('message',function(ev){if(ev.source!==window.parent)return;var d=ev.data;if(!d||typeof d!=='object')return;""" +

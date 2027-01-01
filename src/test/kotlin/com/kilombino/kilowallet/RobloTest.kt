@@ -87,6 +87,20 @@ class RobloTest {
         assertEquals(listOf(uuid, "bc1qanswer"), ans.getJSONArray("args").toList())
     }
 
+    /** 0.16.5: the client's WebSocket protocol since Roblosats 0.9.19: sendWsMessage(id, message) and closeWS(id). */
+    @Test fun webSocketCallsByConnectionId() {
+        val r = roblo(); r.unlocked(key)
+        val page = r.open(listOf()) { "" }
+        // a send on an id with no socket tells the page that connection closed, under its id
+        assertTrue(r.call(page, call("sendWsMessage", uuid, "[\"REQ\"]")))
+        val ev = r.poll(page, 3000).getJSONObject(0)
+        assertEquals("onWsClose", ev.getString("fn")); assertEquals(listOf(uuid), ev.getJSONArray("args").toList())
+        assertTrue(r.call(page, call("closeWS", uuid)))
+        val html = String(r.index(r.info(listOf()), ""))
+        assertTrue(html.contains("A.sendWsMessage=function(id,m){q('sendWsMessage',[id,m]);return true;};"))
+        assertTrue(html.contains("'closeWS'"))
+    }
+
     @Test fun noClearnetAndNoAddressOfThisNetwork() {
         val r = roblo(); r.unlocked(key)
         val page = r.open(emptyList()) { "" }
